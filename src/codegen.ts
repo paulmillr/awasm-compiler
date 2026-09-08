@@ -1948,7 +1948,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
 }
 // Share temporary storage only when every reference stays in one straight-line region.
 // Parameters, initial reads and values crossing control flow keep separate storage.
-const reuseLocals = (fn: any) => {
+const reuseLocals = (fn: any): void => {
   if (!fn.instructions || !fn.locals) return;
   const base = fn.inputs.length;
   const types: string[] = fn.locals.flatMap((g: any) => Array(Number(g.count)).fill(g.type));
@@ -2031,7 +2031,9 @@ const reuseLocals = (fn: any) => {
   fn.locals = groups;
 };
 
-export const __TEST = /* @__PURE__ */ Object.freeze({ reuseLocals });
+export const __TEST: Readonly<{ reuseLocals: typeof reuseLocals }> = /* @__PURE__ */ Object.freeze({
+  reuseLocals,
+});
 
 const peepholeInstrs = (ops: any[]) => {
   const res = [];
