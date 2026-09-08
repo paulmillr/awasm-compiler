@@ -25,10 +25,10 @@ export const TypeCoders: Record<TypeName, P.CoderType<any>> = /* @__PURE__ */ ut
   u16: P.U16LE,
   i32: P.I32LE,
   u32: P.U32LE,
-  f32: P.F32LE,
+  f32: utils.F32LE,
   i64: P.I64LE,
   u64: P.U64LE,
-  f64: P.F64LE,
+  f64: utils.F64LE,
   i128: P.I128LE,
   u128: P.U128LE,
   i256: P.I256LE,
@@ -72,29 +72,29 @@ export const TypeCoders: Record<TypeName, P.CoderType<any>> = /* @__PURE__ */ ut
   // SIMD 32-bit
   i32x2: /* @__PURE__ */ P.array(2, P.I32LE),
   u32x2: /* @__PURE__ */ P.array(2, P.U32LE),
-  f32x2: /* @__PURE__ */ P.array(2, P.F32LE),
+  f32x2: /* @__PURE__ */ P.array(2, utils.F32LE),
   i32x4: /* @__PURE__ */ P.array(4, P.I32LE),
   u32x4: /* @__PURE__ */ P.array(4, P.U32LE),
-  f32x4: /* @__PURE__ */ P.array(4, P.F32LE),
+  f32x4: /* @__PURE__ */ P.array(4, utils.F32LE),
   i32x8: /* @__PURE__ */ P.array(8, P.I32LE),
   u32x8: /* @__PURE__ */ P.array(8, P.U32LE),
-  f32x8: /* @__PURE__ */ P.array(8, P.F32LE),
+  f32x8: /* @__PURE__ */ P.array(8, utils.F32LE),
   i32x16: /* @__PURE__ */ P.array(16, P.I32LE),
   u32x16: /* @__PURE__ */ P.array(16, P.U32LE),
-  f32x16: /* @__PURE__ */ P.array(16, P.F32LE),
+  f32x16: /* @__PURE__ */ P.array(16, utils.F32LE),
   // SIMD 64-bit
   i64x2: /* @__PURE__ */ P.array(2, P.I64LE),
   u64x2: /* @__PURE__ */ P.array(2, P.U64LE),
-  f64x2: /* @__PURE__ */ P.array(2, P.F64LE),
+  f64x2: /* @__PURE__ */ P.array(2, utils.F64LE),
   i64x4: /* @__PURE__ */ P.array(4, P.I64LE),
   u64x4: /* @__PURE__ */ P.array(4, P.U64LE),
-  f64x4: /* @__PURE__ */ P.array(4, P.F64LE),
+  f64x4: /* @__PURE__ */ P.array(4, utils.F64LE),
   i64x8: /* @__PURE__ */ P.array(8, P.I64LE),
   u64x8: /* @__PURE__ */ P.array(8, P.U64LE),
-  f64x8: /* @__PURE__ */ P.array(8, P.F64LE),
+  f64x8: /* @__PURE__ */ P.array(8, utils.F64LE),
   i64x16: /* @__PURE__ */ P.array(16, P.I64LE),
   u64x16: /* @__PURE__ */ P.array(16, P.U64LE),
-  f64x16: /* @__PURE__ */ P.array(16, P.F64LE),
+  f64x16: /* @__PURE__ */ P.array(16, utils.F64LE),
 });
 
 // prettier-ignore
@@ -201,30 +201,12 @@ const opsBasicItems = /* @__PURE__ */ (() =>
   ] as const)();
 const opsShiftsItems = /* @__PURE__ */ (() => ['shr', 'shl', 'rotr', 'rotl'] as const)();
 const opsIntItems = /* @__PURE__ */ (() =>
-  [
-    'and',
-    'or',
-    'xor',
-    'andnot',
-    'not',
-    'clz',
-    'ctz',
-    'popcnt',
-    ...opsShiftsItems,
-  ] as const)();
+  ['and', 'or', 'xor', 'andnot', 'not', 'clz', 'ctz', 'popcnt', ...opsShiftsItems] as const)();
 const opsSignedItems = /* @__PURE__ */ (() => ['abs', 'neg'] as const)();
 const opsCompareItems = /* @__PURE__ */ (() =>
   [...opsCompareBaseItems, ...opsCompareFloatItems] as const)();
 const opsFloatItems = /* @__PURE__ */ (() =>
-  [
-    'sqrt',
-    'ceil',
-    'floor',
-    'trunc',
-    'nearest',
-    'copysign',
-    ...opsCompareFloatItems,
-  ] as const)();
+  ['sqrt', 'ceil', 'floor', 'trunc', 'nearest', 'copysign', ...opsCompareFloatItems] as const)();
 const opsAtomicsItems = /* @__PURE__ */ (() => ['add', 'sub', 'and', 'or', 'xor'] as const)();
 const opsVariadicItems = /* @__PURE__ */ (() =>
   ['add', 'mul', 'and', 'xor', 'or', 'min', 'max'] as const)();
@@ -359,7 +341,9 @@ export const SmallIntType = /* @__PURE__ */ filter(
 // Build the public name list through a pure call so single-export bundles can drop it when unused.
 /** Runtime list of non-bigint type names used by generators. */
 export const TypeName: TypeName[] = /* @__PURE__ */ (() =>
-  utils.deepFreeze(Object.keys(TYPES).filter((k) => !BigIntType.has(k as TypeName)) as TypeName[]))();
+  utils.deepFreeze(
+    Object.keys(TYPES).filter((k) => !BigIntType.has(k as TypeName)) as TypeName[]
+  ))();
 
 /** Scalar lane type extracted from a scalar or SIMD type name. */
 export type ScalarOf<N extends TypeName> = N extends `${infer P}x${number}`
@@ -1361,12 +1345,10 @@ function cast(f: ModuleGraph, fromType: TypeName, toType: TypeName, value: FnOp)
     const sizeMismatch = sizeof(fromType) !== sizeof(toType);
     if (sizeMismatch) {
       if (isSmall(fromType) || isSmall(toType)) {
-        if (
-          !(
-            (isSmall(fromType) && (toType === 'i32' || toType === 'u32')) ||
-            (isSmall(toType) && (fromType === 'i32' || fromType === 'u32'))
-          )
-        )
+        if (!(
+          (isSmall(fromType) && (toType === 'i32' || toType === 'u32')) ||
+          (isSmall(toType) && (fromType === 'i32' || fromType === 'u32'))
+        ))
           throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
       } else throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
     }

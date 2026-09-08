@@ -1,12 +1,12 @@
-import { describe, should } from '@paulmillr/jsbt/test.js';
+import { describe, it } from '@paulmillr/jsbt/test.js';
 import * as P from 'micro-packed';
 import { deepStrictEqual, throws } from 'node:assert';
-import { FnOp, ModuleGraph, toJs, toMod, toWasm } from '../src/codegen.ts';
+import { FnOp, ModuleGraph, __TEST, toJs, toMod, toWasm } from '../src/codegen.ts';
 import * as js from '../src/js.ts';
 import { createJS, exec, wrapModule, wrapWASM } from '../src/js.ts';
 import * as memory from '../src/memory.ts';
 import { PosExpr } from '../src/memory.ts';
-import { Module, array, scalar, struct } from '../src/module.ts';
+import { array, Module, scalar, struct } from '../src/module.ts';
 import { toRuntime } from '../src/runtime.ts';
 import {
   genRuntimeTypeMod,
@@ -43,8 +43,286 @@ const CODERS_BE = {
 const SLOW = false;
 
 describe('Codegen', () => {
+  it('temporary locals preserve operand stack values when storage is reused', () => {
+    const fn = {
+      name: 'run',
+      export: true,
+      inputs: [],
+      outputs: ['i32', 'i32'],
+      locals: [{ type: 'i32', count: 2 }],
+      instructions: [
+        { TAG: 'i32.const', data: 7n },
+        { TAG: 'local.set', data: 0n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.const', data: 9n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'end' },
+      ],
+    };
+    const changed = structuredClone(fn);
+    __TEST.reuseLocals(changed);
+    deepStrictEqual(changed, {
+      ...fn,
+      locals: [{ type: 'i32', count: 1 }],
+      instructions: fn.instructions.map((op) =>
+        op.TAG.startsWith('local.') ? { ...op, data: 0n } : op
+      ),
+    });
+    for (const current of [fn, changed]) {
+      const mod = { name: 'locals', memory: { size: 65536, export: true }, functions: [current] };
+      const native = new WebAssembly.Instance(new WebAssembly.Module(wasm.createWasm(mod as any)))
+        .exports;
+      const fallback = exec(wrapModule(mod as any, createJS(mod as any), {}));
+      for (let i = 0; i < 3; i++) {
+        deepStrictEqual((native.run as Function)(), [7, 9]);
+        deepStrictEqual(fallback.run(), [7, 9]);
+      }
+    }
+  });
+  it('temporary locals retain parameters, initial reads and values crossing control flow', () => {
+    const fn = {
+      name: 'run',
+      inputs: ['i32'],
+      outputs: ['i32'],
+      locals: [{ type: 'i32', count: 3 }],
+      instructions: [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'block', data: 'void', hoist: [1] },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'drop' },
+        { TAG: 'i32.const', data: 3n },
+        { TAG: 'local.set', data: 3n },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'i32.add' },
+        { TAG: 'end' },
+      ],
+    };
+    const expected = structuredClone(fn);
+    __TEST.reuseLocals(fn);
+    deepStrictEqual(fn, expected);
+  });
+  it('temporary locals remap shared instructions without changing their source', () => {
+    const get = { TAG: 'local.get', data: 2n };
+    const fn = {
+      name: 'run',
+      export: true,
+      inputs: [],
+      outputs: ['i32'],
+      locals: [{ type: 'i32', count: 3 }],
+      instructions: [
+        { TAG: 'i32.const', data: 7n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'drop' },
+        { TAG: 'i32.const', data: 100n },
+        { TAG: 'local.set', data: 0n },
+        { TAG: 'i32.const', data: 9n },
+        { TAG: 'local.set', data: 2n },
+        get,
+        get,
+        { TAG: 'i32.add' },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.add' },
+        { TAG: 'end' },
+      ],
+    };
+    const before = structuredClone(fn);
+    const changed = { ...fn };
+    __TEST.reuseLocals(changed);
+    const mod = { name: 'shared', memory: { size: 65536, export: true }, functions: [changed] };
+    const native = new WebAssembly.Instance(new WebAssembly.Module(wasm.createWasm(mod as any)))
+      .exports;
+    const fallback = exec(wrapModule(mod as any, createJS(mod as any), {}));
+    deepStrictEqual([(native.run as Function)(), fallback.run()], [118, 118]);
+    deepStrictEqual(fn, before);
+    deepStrictEqual(changed, {
+      ...before,
+      locals: [{ type: 'i32', count: 2 }],
+      instructions: before.instructions.map((op) =>
+        op.TAG.startsWith('local.') ? { ...op, data: [0n, 0n, 1n][Number(op.data)] } : op
+      ),
+    });
+  });
+  it('JS byte fills retain clamping and imported memory behavior', () => {
+    for (const size of [0, 1, 3, 4, 257])
+      for (const shared of [false, true]) {
+        const mod = {
+          name: 'fills',
+          memory: { size, import: true, shared, export: true },
+          functions: [
+            {
+              name: 'fill',
+              export: true,
+              inputs: ['i32', 'i32', 'i32'],
+              outputs: [],
+              locals: [],
+              instructions: [
+                { TAG: 'local.get', data: 0n },
+                { TAG: 'local.get', data: 1n },
+                { TAG: 'local.get', data: 2n },
+                { TAG: 'memory.fill', data: 0 },
+                { TAG: 'end' },
+              ],
+            },
+          ],
+        };
+        const buffer = shared ? new SharedArrayBuffer(size) : new ArrayBuffer(size);
+        const out = exec(wrapModule(mod as any, createJS(mod as any), {}), {
+          env: { _memory: { buffer } },
+        });
+        const expected = new Uint8Array(size);
+        for (const start of [0, 1, 4, 63, 64, 127, 128, 255, 256, -1, 0x80000000])
+          for (const len of [0, 1, 4, 32, 64, 128, 129, 257, -1])
+            for (const value of [0, 511, -1]) {
+              out.memory.fill(165);
+              expected.fill(165);
+              expected.fill(value, start >>> 0, (start >>> 0) + (len >>> 0));
+              out.fill(start, value, len);
+              deepStrictEqual(out.memory, expected);
+            }
+        if (!shared) {
+          structuredClone(buffer, { transfer: [buffer] });
+          throws(() => out.fill(0, 0, 0), TypeError);
+        }
+      }
+  });
+  it('byte fills preserve exact ranges in JS and Wasm', () => {
+    const mod = new Module('fills')
+      .mem('data', array('u8', {}, 257))
+      .fn('__awasm_fill', ['u32', 'u32', 'u32'], 'void', (f, start, len, value) => {
+        f.memory.data.as8().range(start, len).fill(value);
+      });
+    for (const compile of [toJs, toWasm]) {
+      const out = exec(compile(mod));
+      const expected = new Uint8Array(out.memory.length);
+      for (const start of [0, 1, 3, 4, 31, 32, 63, 64, 127, 128, 255, 257])
+        for (const len of [0, 1, 3, 4, 31, 32, 63, 64, 127, 128, 129, 257])
+          for (const value of [0, 1, 255, 256, 511, 0xffffffff]) {
+            if (start + len > 257) continue;
+            out.memory.fill(165);
+            expected.fill(165);
+            expected.fill(value, start, start + len);
+            out.__awasm_fill(start, len, value);
+            deepStrictEqual(out.memory, expected);
+          }
+    }
+  });
+  it('memory snapshots survive conditional branch fallthrough', () => {
+    const mod = new Module('snapshots')
+      .mem('data', array('u32', {}, 5))
+      .fn('run', ['u32'], 'void', (f, n) => {
+        const { u32: T, u64 } = f.types;
+        const data = f.memory.data;
+        const flags = T.or(data[0].get(), data[1].get());
+        f.doN1([u64.const(0)], n, (_i, count) => {
+          f.ifElse(
+            T.and(
+              u64.eqz(count),
+              T.eqz(T.or(data[0].get(), data[1].get(), data[2].get(), data[3].get()))
+            ),
+            [],
+            () => {
+              data[4].set(T.const(7));
+            },
+            () => {
+              data[4].set(T.add(flags, T.const(9)));
+            }
+          );
+          return [u64.add(count, u64.const(1))];
+        });
+      });
+    for (const compile of [toJs, toWasm])
+      for (const optimize of [false, true])
+        for (const jsStateArray of [false, true]) {
+          const out = exec(compile(mod, { optimize, jsStateArray }));
+          const data = new Uint32Array(out.segments.data.buffer, out.segments.data.byteOffset, 5);
+          for (const [a, b] of [
+            [0, 0],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+            [0xffffffff, 0],
+          ]) {
+            data.set([a, b, 0, 0, 0]);
+            out.run(1);
+            deepStrictEqual(Array.from(data), [a, b, 0, 0, a || b ? ((a | b) + 9) >>> 0 : 7]);
+            out.run(2);
+            deepStrictEqual(Array.from(data), [a, b, 0, 0, ((a | b) + 9) >>> 0]);
+          }
+        }
+  });
+  it('thread batches count main separately from online workers', () => {
+    const mod = new Module('participants')
+      .mem('data', array('u32', {}, 32))
+      .mem('owners', array('u32', {}, 32))
+      .importFn('owner', [], 'u32')
+      .batchFn('run', { lanes: 4, perThread: 4 }, ['u32'], (f, lanes, pos, _perBatch, seed) => {
+        const T = f.getType('u32', lanes);
+        const [owner] = f.functions.owner.call();
+        f.memory.data
+          .lanes(lanes)
+          [pos].set(T.add(T.fromN('u32', seed), T.fromN('u32', pos), T.laneOffsets()));
+        f.memory.owners.lanes(lanes)[pos].set(T.fromN('u32', owner));
+      });
+    for (const compile of [toJs, toWasm])
+      for (const useSIMD of [false, true])
+        for (const threadLimit of [undefined, 1, 2]) {
+          let active = 0;
+          let mask = 0;
+          let out: any;
+          const pool = {
+            install: () => 0,
+            online: () => mask,
+            notify(_id: number, selected: number) {
+              for (let id = 1; id < 32; id++)
+                if (selected & (1 << id)) {
+                  active = id;
+                  out.initWorker(id, 0, 1);
+                }
+              active = 0;
+            },
+          };
+          out = exec(
+            compile(mod, { useThreads: true, useSIMD, threadLimit }),
+            { env: { owner: () => active } },
+            pool
+          );
+          for (const online of [[], [1], [2, 5], [31]]) {
+            for (let id = 1; id < 32; id++) out.stopWorker(id);
+            mask = online.reduce((bits, id) => (bits | (1 << id)) >>> 0, 0);
+            for (const id of online) out.initWorker(id, 1, 0);
+            for (const count of [0, 1, 2, 7, 16])
+              for (const perBatch of [1, 8]) {
+                out.segments.data.fill(0);
+                out.segments.owners.fill(0);
+                out.run(3, count, perBatch, 100);
+                const data = new Uint32Array(32);
+                const owners = new Uint32Array(32);
+                const want = Math.ceil(count / Math.max(1, Math.ceil(4 / perBatch)));
+                const participants = Math.max(
+                  1,
+                  Math.min(count, online.length + 1, want, threadLimit || 32)
+                );
+                const chunk = Math.ceil(count / participants);
+                for (let i = 0; i < count; i++) {
+                  data[i + 3] = 103 + i;
+                  const shard = Math.floor(i / chunk);
+                  owners[i + 3] = shard ? online[shard - 1] : 0;
+                }
+                deepStrictEqual(
+                  { data: utils.u32(out.segments.data), owners: utils.u32(out.segments.owners) },
+                  { data, owners }
+                );
+              }
+          }
+        }
+  });
   describe('Basic', () => {
-    should('Basic', () => {
+    it('Basic', () => {
       const m = new Module('basicTest');
       m.fn('test', ['i32', 'i32'], 'i32', (f, A, B) => {
         const { i32 } = f.types;
@@ -55,7 +333,7 @@ describe('Codegen', () => {
         deepStrictEqual(mod.test(3, 2 ** 31), -2147483645);
       });
     });
-    should('select', () => {
+    it('select', () => {
       const genSelect = (t) => {
         const m = new Module('basicTest');
         // cond is always i32!
@@ -80,7 +358,7 @@ describe('Codegen', () => {
       test(exec(toWasm(genSelect('i64'))), 'i64');
       test(exec(toWasm(genSelect('u64'))), 'u64');
     });
-    should('u64 arg lowering', () => {
+    it('u64 arg lowering', () => {
       const m = new Module('basicTest');
       m.mem('test', array('u64', {}, 1));
       m.fn('test', ['u64'], 'void', (f, A) => {
@@ -95,9 +373,1119 @@ describe('Codegen', () => {
         );
       });
     });
+    type ReportSeq = { name: string; seq: string[] };
+    const opReport = () => ({ ops: {}, ngrams: {}, functions: [] });
+    const expectedReport = (mod: string, seqs: ReportSeq[]) => {
+      const expected: {
+        ops: Record<string, number>;
+        ngrams: Record<string, number>;
+        functions: { module: string; label: string; name: string; ops: number }[];
+      } = { ops: {}, ngrams: {}, functions: [] };
+      const bump = (obj: Record<string, number>, key: string) => {
+        if (!obj[key]) obj[key] = 0;
+        obj[key]++;
+      };
+      for (const { name, seq } of [...seqs].sort((a, b) => a.name.localeCompare(b.name))) {
+        expected.functions.push({ module: mod, label: mod, name, ops: seq.length });
+        for (const tag of seq) bump(expected.ops, tag);
+        for (let n = 2; n <= 4; n++) {
+          for (let i = 0; i <= seq.length - n; i++)
+            bump(expected.ngrams, seq.slice(i, i + n).join(' '));
+        }
+      }
+      return expected;
+    };
+    const checkReport = (m: Module, seqs: ReportSeq[], opts = {}) => {
+      const report = opReport();
+      toMod(m, { ...opts, wasmTee: false, opNgrams: report } as any);
+      deepStrictEqual(report, expectedReport(m.name, seqs));
+    };
+    const wasmFns = (m: Module, opts: any) =>
+      Object.fromEntries(
+        toMod(m, opts).wasmMod.functions.map((fn: any) => [fn.name, fn.instructions])
+      );
+    it('collects emitted op ngrams', () => {
+      const report = { ops: {}, ngrams: {}, functions: [] };
+      const m = new Module('ngrams');
+      m.fn('sum', ['i32', 'i32'], 'i32', (f, a, b) => {
+        const { i32 } = f.types;
+        return [i32.add(i32.add(a, b), i32.const(1))];
+      });
+      toMod(m, { optimize: false, wasmTee: false, opNgrams: report } as any);
+      deepStrictEqual(report, {
+        ops: {
+          'local.get': 2,
+          'i32.add': 2,
+          'i32.const(1)': 1,
+          'local.tee': 1,
+          end: 1,
+        },
+        ngrams: {
+          'local.get local.get': 1,
+          'local.get i32.add': 1,
+          'i32.add i32.const(1)': 1,
+          'i32.const(1) i32.add': 1,
+          'i32.add local.tee': 1,
+          'local.tee end': 1,
+          'local.get local.get i32.add': 1,
+          'local.get i32.add i32.const(1)': 1,
+          'i32.add i32.const(1) i32.add': 1,
+          'i32.const(1) i32.add local.tee': 1,
+          'i32.add local.tee end': 1,
+          'local.get local.get i32.add i32.const(1)': 1,
+          'local.get i32.add i32.const(1) i32.add': 1,
+          'i32.add i32.const(1) i32.add local.tee': 1,
+          'i32.const(1) i32.add local.tee end': 1,
+        },
+        functions: [{ module: 'ngrams', label: 'ngrams', name: 'sum', ops: 7 }],
+      });
+    });
+    it('reads the public opNgrams option once', () => {
+      const report = opReport();
+      const m = new Module('ngramGetter').fn('run', ['u32'], 'u32', (_f, x) => x);
+      let reads = 0;
+      const opts = Object.defineProperty({ wasmTee: false }, 'opNgrams', {
+        get() {
+          reads++;
+          return report;
+        },
+      });
+      toMod(m, opts as any);
+      deepStrictEqual(
+        { reads, report },
+        {
+          reads: 1,
+          report: expectedReport('ngramGetter', [{ name: 'run', seq: ['local.get', 'end'] }]),
+        }
+      );
+    });
+    it('collects exact public ngram examples', () => {
+      const report = { ...opReport(), examples: {} };
+      const m = new Module('ngramExamples')
+        .fn('alpha', [], 'i32', (f) => f.types.i32.const(7))
+        .fn('beta', [], 'i32', (f) => f.types.i32.const(7))
+        .fn('negativeZero', [], 'f64', (f) => f.types.f64.const(-0));
+      toMod(m, {
+        optimize: false,
+        wasmTee: false,
+        opNgrams: report,
+        opNgramLabel: 'custom',
+        opNgramExamples: 1,
+      } as any);
+      deepStrictEqual(report, {
+        ops: { 'i32.const(7)': 2, end: 3, 'f64.const(-0)': 1 },
+        ngrams: { 'i32.const(7) end': 2, 'f64.const(-0) end': 1 },
+        functions: [
+          { module: 'ngramExamples', label: 'custom', name: 'alpha', ops: 2 },
+          { module: 'ngramExamples', label: 'custom', name: 'beta', ops: 2 },
+          { module: 'ngramExamples', label: 'custom', name: 'negativeZero', ops: 2 },
+        ],
+        examples: {
+          'i32.const(7) end': [
+            {
+              id: 'custom:alpha@0',
+              module: 'ngramExamples',
+              label: 'custom',
+              name: 'alpha',
+              at: 0,
+              context: ['i32.const(7)', 'end'],
+            },
+          ],
+          'f64.const(-0) end': [
+            {
+              id: 'custom:negativeZero@0',
+              module: 'ngramExamples',
+              label: 'custom',
+              name: 'negativeZero',
+              at: 0,
+              context: ['f64.const(-0)', 'end'],
+            },
+          ],
+        },
+      });
+    });
+    it('optimizes zero shifts and rotates', () => {
+      const m = new Module('shiftZero');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        for (const op of ['shl', 'shr', 'rotl', 'rotr'] as const) {
+          const name = `${type}_${op}`;
+          cases.push({ name, seq: ['local.get', 'end'] });
+          m.fn(name, [type], type, (f, a) => [(f.types[type] as any)[op](a, 0)]);
+        }
+      }
+      checkReport(m, cases, { optimize: true });
+    });
+    it('inverts comparisons followed by eqz', () => {
+      const m = new Module('cmpEqz');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        for (const op of ['eq', 'ge', 'gt', 'le', 'lt', 'ne'] as const) {
+          const name = `${type}_${op}`;
+          cases.push({ type, op, name });
+          m.fn(name, [type, type], 'u32', (f, a, b) => {
+            const T = f.types[type] as any;
+            return [f.types.u32.eqz(T[op](a, b))];
+          });
+        }
+      }
+      const inverse: Record<string, string> = {
+        eq: 'ne',
+        ne: 'eq',
+        lt: 'ge',
+        gt: 'le',
+        le: 'gt',
+        ge: 'lt',
+      };
+      const seqs = cases.map((c) => {
+        const wasmType = c.type.endsWith('64') ? 'i64' : 'i32';
+        const suffix = c.op === 'eq' || c.op === 'ne' ? '' : c.type.startsWith('u') ? '_u' : '_s';
+        return {
+          name: c.name,
+          seq: [
+            'local.get',
+            'local.get',
+            `${wasmType}.${inverse[c.op]}${suffix}`,
+            'local.tee',
+            'end',
+          ],
+        };
+      });
+      checkReport(m, seqs, { optimize: false });
+    });
+    it('drops redundant masks before narrow stores', () => {
+      const m = new Module('storeMask')
+        .mem('buf32', array('u32', {}, 1))
+        .mem('buf64', array('u64', {}, 1));
+      const cases = [];
+      for (const type of ['i32', 'u32'] as const) {
+        for (const bits of [8, 16] as const) {
+          const tag = `i32.store${bits}`;
+          const name = `${type}_store${bits}`;
+          cases.push({ name, seq: ['i32.const(0)', 'local.get', tag, 'end'] });
+          m.fn(name, [type], 'void', (f, v) => {
+            const T = f.types[type] as any;
+            const view = bits === 8 ? f.memory.buf32.as8(type) : f.memory.buf32.as16(type);
+            view[0].set(T.and(v, T.const((1 << bits) - 1)));
+          });
+        }
+      }
+      for (const type of ['i64', 'u64'] as const) {
+        for (const bits of [8, 16, 32] as const) {
+          const tag = `i64.store${bits}`;
+          const name = `${type}_store${bits}`;
+          cases.push({ name, seq: ['i32.const(0)', 'local.get', tag, 'end'] });
+          m.fn(name, [type], 'void', (f, v) => {
+            const T = f.types[type] as any;
+            const view =
+              bits === 8
+                ? f.memory.buf64.as8(type)
+                : bits === 16
+                  ? f.memory.buf64.as16(type)
+                  : f.memory.buf64.as32(type);
+            view[0].set(T.and(v, T.const((1n << BigInt(bits)) - 1n)));
+          });
+        }
+      }
+      checkReport(m, cases, { optimize: false });
+    });
+    it('combines adjacent scalar masks', () => {
+      const m = new Module('maskChain');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        const wasmType = type.endsWith('64') ? 'i64' : 'i32';
+        cases.push({
+          name: type,
+          seq: ['local.get', `${wasmType}.const(255)`, `${wasmType}.and`, 'local.tee', 'end'],
+        });
+        m.fn(type, [type], type, (f, v) => {
+          const T = f.types[type] as any;
+          const c0 = type.endsWith('64') ? 255n : 255;
+          const c1 = type.endsWith('64') ? 65535n : 65535;
+          return [T.and(T.and(v, T.const(c0)), T.const(c1))];
+        });
+      }
+      checkReport(m, cases, { optimize: false });
+    });
+    it('turns xor with all-one masks into not', () => {
+      const m = new Module('xorNot');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        const wasmType = type.endsWith('64') ? 'i64' : 'i32';
+        // Unsigned constants must use their encoded all-one value; `-1` is rejected by coders.
+        const value =
+          type === 'u64'
+            ? BigInt('0xffffffffffffffff')
+            : type === 'i64'
+              ? -1n
+              : type === 'u32'
+                ? 0xffffffff
+                : -1;
+        cases.push({ name: type, seq: ['local.get', `${wasmType}.not`, 'local.tee', 'end'] });
+        m.fn(type, [type], type, (f, v) => {
+          const T = f.types[type] as any;
+          return [T.xor(v, T.const(value))];
+        });
+      }
+      checkReport(m, cases, { optimize: true });
+      const wasmReport = opReport();
+      toWasm(m, { wasmTee: false, opNgrams: wasmReport } as any);
+      deepStrictEqual(
+        wasmReport,
+        expectedReport(
+          'xorNot',
+          cases.map(({ name }) => {
+            const wasmType = name.endsWith('64') ? 'i64' : 'i32';
+            return {
+              name,
+              seq: ['local.get', `${wasmType}.const(-1)`, `${wasmType}.xor`, 'local.tee', 'end'],
+            };
+          })
+        )
+      );
+    });
+    it('folds scalar div/rem by one and unsigned powers of two', () => {
+      const m = new Module('divRemConst');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        const wasmType = type.endsWith('64') ? 'i64' : 'i32';
+        const one = type.endsWith('64') ? 1n : 1;
+        cases.push({ name: `${type}_div1`, seq: ['local.get', 'end'] });
+        cases.push({ name: `${type}_rem1`, seq: [`${wasmType}.const(0)`, 'end'] });
+        m.fn(`${type}_div1`, [type], type, (f, v) => {
+          const T = f.types[type] as any;
+          return [T.div(v, T.const(one))];
+        });
+        m.fn(`${type}_rem1`, [type], type, (f, v) => {
+          const T = f.types[type] as any;
+          return [T.rem(v, T.const(one))];
+        });
+      }
+      for (const type of ['u32', 'u64'] as const) {
+        const wasmType = type.endsWith('64') ? 'i64' : 'i32';
+        const four = type.endsWith('64') ? 4n : 4;
+        cases.push({
+          name: `${type}_div4`,
+          seq: ['local.get', `${wasmType}.const(2)`, `${wasmType}.shr_u`, 'local.tee', 'end'],
+        });
+        cases.push({
+          name: `${type}_rem4`,
+          seq: ['local.get', `${wasmType}.const(3)`, `${wasmType}.and`, 'local.tee', 'end'],
+        });
+        m.fn(`${type}_div4`, [type], type, (f, v) => {
+          const T = f.types[type] as any;
+          return [T.div(v, T.const(four))];
+        });
+        m.fn(`${type}_rem4`, [type], type, (f, v) => {
+          const T = f.types[type] as any;
+          return [T.rem(v, T.const(four))];
+        });
+      }
+      checkReport(m, cases, { optimize: true });
+    });
+    it('turns equality with zero into eqz', () => {
+      const m = new Module('eqZero');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        const wasmType = type.endsWith('64') ? 'i64' : 'i32';
+        const zero = type.endsWith('64') ? 0n : 0;
+        for (const side of ['left', 'right'] as const) {
+          const name = `${type}_${side}`;
+          cases.push({ name, seq: ['local.get', `${wasmType}.eqz`, 'local.tee', 'end'] });
+          m.fn(name, [type], 'u32', (f, v) => {
+            const T = f.types[type] as any;
+            const z = T.const(zero);
+            return [side === 'left' ? T.eq(z, v) : T.eq(v, z)];
+          });
+        }
+      }
+      checkReport(m, cases, { optimize: true });
+    });
+    it('turns final right-zero equality into eqz', () => {
+      const m = new Module('eqZeroFinal');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        const wasmType = type.endsWith('64') ? 'i64' : 'i32';
+        const zero = type.endsWith('64') ? 0n : 0;
+        cases.push({ name: type, seq: ['local.get', `${wasmType}.eqz`, 'local.tee', 'end'] });
+        m.fn(type, [type], 'u32', (f, v) => {
+          const T = f.types[type] as any;
+          return [T.eq(v, T.const(zero))];
+        });
+      }
+      checkReport(m, cases, { optimize: false });
+    });
+    it('turns and-not shapes into andnot', () => {
+      const m = new Module('andNot');
+      const cases = [];
+      for (const type of ['i32', 'i64', 'u32', 'u64'] as const) {
+        const wasmType = type.endsWith('64') ? 'i64' : 'i32';
+        cases.push({
+          name: type,
+          seq: ['local.get', 'local.get', `${wasmType}.andnot`, 'local.tee', 'end'],
+        });
+        m.fn(type, [type, type], type, (f, a, b) => {
+          const T = f.types[type] as any;
+          return [T.and(T.not(a), b)];
+        });
+      }
+      checkReport(m, cases, { optimize: true });
+      const wasmReport = opReport();
+      toWasm(m, { wasmTee: false, opNgrams: wasmReport } as any);
+      deepStrictEqual(
+        wasmReport,
+        expectedReport(
+          'andNot',
+          cases.map(({ name }) => {
+            const wasmType = name.endsWith('64') ? 'i64' : 'i32';
+            return {
+              name,
+              seq: [
+                'local.get',
+                'local.get',
+                `${wasmType}.const(-1)`,
+                `${wasmType}.xor`,
+                `${wasmType}.and`,
+                'local.tee',
+                'end',
+              ],
+            };
+          })
+        )
+      );
+    });
+    it('removes redundant double eqz for booleans and condition slots', () => {
+      const exact = new Module('doubleEqzExact');
+      exact.fn('boolOr', ['u32', 'u32', 'u32'], 'u32', (f, a, b, c) => {
+        const { u32 } = f.types;
+        const x = u32.or(u32.lt(a, b), u32.lt(b, c));
+        return [u32.eqz(u32.eqz(x))];
+      });
+      checkReport(
+        exact,
+        [
+          {
+            name: 'boolOr',
+            seq: [
+              'local.get',
+              'local.get',
+              'i32.lt_u',
+              'local.get',
+              'local.get',
+              'i32.lt_u',
+              'i32.or',
+              'local.tee',
+              'end',
+            ],
+          },
+        ],
+        { optimize: true }
+      );
+      const cond = new Module('doubleEqzCond');
+      cond.fn('branch', ['u32'], 'u32', (f, c) => {
+        const { u32 } = f.types;
+        return f.block([u32.const(1)], (v) => {
+          f.brIf(0, u32.eqz(u32.eqz(c)), u32.const(2));
+          return [v];
+        });
+      });
+      cond.fn('select', ['u32', 'u32', 'u32'], 'u32', (f, a, b, c) => {
+        const { u32 } = f.types;
+        return [u32.select(u32.eqz(u32.eqz(c)), a, b)];
+      });
+      const fns = wasmFns(cond, { optimize: false, wasmTee: false });
+      deepStrictEqual(fns.branch, [
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'block', data: 'void', hoist: [1] },
+        { TAG: 'block', data: 'void' },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.eqz' },
+        { TAG: 'br_if', data: 0n },
+        { TAG: 'i32.const', data: 2n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'br', data: 1n },
+        { TAG: 'end' },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.select, [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'select' },
+        { TAG: 'local.tee', data: 3n },
+        { TAG: 'end' },
+      ]);
+    });
+    it('folds scalar boolean selects with constant arms', () => {
+      const m = new Module('boolSelect');
+      m.fn('nonzero', ['u32'], 'u32', (f, c) => {
+        const { u32 } = f.types;
+        return [u32.select(c, u32.const(1), u32.const(0))];
+      });
+      m.fn('zero', ['u32'], 'u32', (f, c) => {
+        const { u32 } = f.types;
+        return [u32.select(c, u32.const(0), u32.const(1))];
+      });
+      m.fn('knownBool', ['u32'], 'u32', (f, c) => {
+        const { u32 } = f.types;
+        const ok = u32.eqz(c);
+        return [u32.select(ok, u32.const(1), u32.const(0))];
+      });
+      checkReport(
+        m,
+        [
+          { name: 'knownBool', seq: ['local.get', 'i32.eqz', 'local.tee', 'end'] },
+          { name: 'nonzero', seq: ['local.get', 'i32.const(0)', 'i32.ne', 'local.tee', 'end'] },
+          { name: 'zero', seq: ['local.get', 'i32.eqz', 'local.tee', 'end'] },
+        ],
+        { optimize: true }
+      );
+    });
+    it('uses 32-bit nonzero values directly as conditions', () => {
+      const m = new Module('nonzeroCond');
+      m.fn('branch', ['u32'], 'u32', (f, c) => {
+        const { u32 } = f.types;
+        return f.block([u32.const(1)], (v) => {
+          f.brIf(0, u32.ne(c, u32.const(0)), u32.const(2));
+          return [v];
+        });
+      });
+      m.fn('select', ['u32', 'u32', 'u32'], 'u32', (f, a, b, c) => {
+        const { u32 } = f.types;
+        return [u32.select(u32.ne(c, u32.const(0)), a, b)];
+      });
+      const fns = wasmFns(m, { optimize: true, wasmTee: false });
+      deepStrictEqual(fns.branch, [
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'block', data: 'void', hoist: [1] },
+        { TAG: 'block', data: 'void' },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.eqz' },
+        { TAG: 'br_if', data: 0n },
+        { TAG: 'i32.const', data: 2n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'br', data: 1n },
+        { TAG: 'end' },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.select, [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'select' },
+        { TAG: 'local.tee', data: 3n },
+        { TAG: 'end' },
+      ]);
+    });
+    it('preserves data select and mask shapes for constant-time expressions', () => {
+      const m = new Module('constTimeSelect');
+      m.fn('sameArm32', ['u32', 'u32'], 'u32', (f, c, a) => {
+        const { u32 } = f.types;
+        // Same-arm selects still evaluate the condition; do not fold them into a plain value.
+        return [u32.select(c, a, a)];
+      });
+      m.fn('maskBlend', ['u32', 'u32', 'u32'], 'u32', (f, mask, a, b) => {
+        const { u32 } = f.types;
+        return [u32.or(u32.and(a, mask), u32.andnot(b, mask))];
+      });
+      const fns = wasmFns(m, { optimize: true, wasmTee: false });
+      deepStrictEqual(fns.sameArm32, [
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'select' },
+        { TAG: 'local.tee', data: 2n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.maskBlend, [
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.and' },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.andnot' },
+        { TAG: 'i32.or' },
+        { TAG: 'local.tee', data: 3n },
+        { TAG: 'end' },
+      ]);
+      const m64 = new Module('constTimeSelect64');
+      m64.fn('sameArm64', ['u32', 'u64'], 'u64', (f, c, a) => {
+        const { u64 } = f.types;
+        return [u64.select(c, a, a)];
+      });
+      const mod64 = toMod(m64, {
+        optimize: true,
+        lowerWasm: true,
+        native64bit: true,
+        wasmTee: false,
+      });
+      deepStrictEqual(mod64.wasmMod.functions[0].instructions, [
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'select' },
+        { TAG: 'local.tee', data: 2n },
+        { TAG: 'end' },
+      ]);
+    });
+    it('uses guard blocks for large pure branch yields', () => {
+      const m = new Module('branchGuard');
+      m.fn('run', ['u32'], ['u32', 'u32', 'u32', 'u32', 'u32', 'u32'], (f, c) => {
+        const { u32 } = f.types;
+        return f.block(
+          [0, 1, 2, 3, 4, 5].map((i) => u32.const(i)),
+          (...v) => {
+            f.brIf(0, c, ...[10, 11, 12, 13, 14, 15].map((i) => u32.const(i)));
+            return v;
+          }
+        );
+      });
+      const mod = toMod(m, {
+        optimize: true,
+        lowerWasm: true,
+        wasmBlockType: true,
+        wasmTee: false,
+        useSIMD: true,
+        nativeSIMD: true,
+        native64bit: true,
+      });
+      deepStrictEqual(mod.wasmMod.functions[0].instructions, [
+        { TAG: 'i32.const', data: 0n },
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'i32.const', data: 2n },
+        { TAG: 'i32.const', data: 3n },
+        { TAG: 'i32.const', data: 4n },
+        { TAG: 'i32.const', data: 5n },
+        {
+          TAG: 'block',
+          data: {
+            inputs: ['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+            outputs: ['i32', 'i32', 'i32', 'i32', 'i32', 'i32'],
+          },
+          hoist: [1, 2, 3, 4, 5, 6],
+        },
+        { TAG: 'local.set', data: 6n },
+        { TAG: 'local.set', data: 5n },
+        { TAG: 'local.set', data: 4n },
+        { TAG: 'local.set', data: 3n },
+        { TAG: 'local.set', data: 2n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'block', data: 'void', hoist: [] },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.eqz' },
+        { TAG: 'br_if', data: 0n },
+        { TAG: 'i32.const', data: 10n },
+        { TAG: 'i32.const', data: 11n },
+        { TAG: 'i32.const', data: 12n },
+        { TAG: 'i32.const', data: 13n },
+        { TAG: 'i32.const', data: 14n },
+        { TAG: 'i32.const', data: 15n },
+        { TAG: 'br', data: 1n },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'local.get', data: 4n },
+        { TAG: 'local.get', data: 5n },
+        { TAG: 'local.get', data: 6n },
+        { TAG: 'end' },
+        { TAG: 'local.set', data: 6n },
+        { TAG: 'local.set', data: 5n },
+        { TAG: 'local.set', data: 4n },
+        { TAG: 'local.set', data: 3n },
+        { TAG: 'local.set', data: 2n },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'local.get', data: 4n },
+        { TAG: 'local.get', data: 5n },
+        { TAG: 'local.get', data: 6n },
+        { TAG: 'end' },
+      ]);
+    });
+    it('removes masks made redundant by known zero bits', () => {
+      const m = new Module('knownMask').mem('buf32', array('u32', {}, 1));
+      m.fn('load8', [], 'u32', (f) => {
+        const { u32 } = f.types;
+        return [u32.and(f.memory.buf32.as8('u32')[0].get(), u32.const(0xff))];
+      });
+      m.fn('cmp', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        return [u32.and(u32.lt(a, b), u32.const(1))];
+      });
+      m.fn('shr', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.and(u32.shr(a, 24), u32.const(0xff))];
+      });
+      m.fn('popcnt', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.and(u32.popcnt(a), u32.const(0xff))];
+      });
+      m.fn('divRange', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        const masked = u32.and(a, u32.const(0xff));
+        return [u32.and(u32.div(masked, u32.const(3)), u32.const(0xff))];
+      });
+      m.fn('divTrapRange', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        const left = u32.and(a, u32.const(0xff));
+        const right = u32.and(b, u32.const(0xff));
+        return [u32.and(u32.div(left, right), u32.const(0xff))];
+      });
+      m.fn('remRange', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.and(u32.rem(a, u32.const(255)), u32.const(0xff))];
+      });
+      m.fn('remTrapRange', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        const right = u32.and(b, u32.const(0xff));
+        return [u32.and(u32.rem(a, right), u32.const(0xff))];
+      });
+      m.fn('zeroBitValue', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.and(u32.shl(a, 1), u32.const(1))];
+      });
+      m.fn('signedI8Mask', ['i32'], 'i32', (f, a) => {
+        const { i32 } = f.types;
+        const ext = i32.shr(i32.shl(a, 24), 24);
+        return [i32.and(ext, i32.const(0xff))];
+      });
+      m.fn('signedI64I16Mask', ['i64'], 'i64', (f, a) => {
+        const { i64 } = f.types;
+        const ext = i64.shr(i64.shl(a, 48), 48);
+        return [i64.and(ext, i64.const(0xffffn))];
+      });
+      m.fn('rangeSelect', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        const load = f.memory.buf32.as8('u32')[0].get();
+        const add = u32.add(load, u32.const(16));
+        return [u32.and(u32.select(u32.lt(a, b), add, u32.const(1)), u32.const(0x1ff))];
+      });
+      checkReport(
+        m,
+        [
+          { name: 'cmp', seq: ['local.get', 'local.get', 'i32.lt_u', 'local.tee', 'end'] },
+          {
+            name: 'divRange',
+            seq: [
+              'local.get',
+              'i32.const(255)',
+              'i32.and',
+              'i32.const(3)',
+              'i32.div_u',
+              'local.tee',
+              'end',
+            ],
+          },
+          {
+            name: 'divTrapRange',
+            seq: [
+              'local.get',
+              'i32.const(255)',
+              'i32.and',
+              'local.get',
+              'i32.const(255)',
+              'i32.and',
+              'i32.div_u',
+              'local.tee',
+              'end',
+            ],
+          },
+          { name: 'load8', seq: ['i32.const(0)', 'i32.load8_u', 'local.tee', 'end'] },
+          { name: 'popcnt', seq: ['local.get', 'i32.popcnt', 'local.tee', 'end'] },
+          {
+            name: 'rangeSelect',
+            seq: [
+              'i32.const(0)',
+              'i32.load8_u',
+              'local.tee',
+              'i32.const(16)',
+              'i32.add',
+              'i32.const(1)',
+              'local.get',
+              'local.get',
+              'i32.lt_u',
+              'select',
+              'local.tee',
+              'end',
+            ],
+          },
+          {
+            name: 'remRange',
+            seq: ['local.get', 'i32.const(255)', 'i32.rem_u', 'local.tee', 'end'],
+          },
+          {
+            name: 'remTrapRange',
+            seq: [
+              'local.get',
+              'local.get',
+              'i32.const(255)',
+              'i32.and',
+              'i32.rem_u',
+              'local.tee',
+              'end',
+            ],
+          },
+          { name: 'shr', seq: ['local.get', 'i32.const(24)', 'i32.shr_u', 'local.tee', 'end'] },
+          {
+            name: 'signedI64I16Mask',
+            seq: ['local.get', 'i64.const(65535)', 'i64.and', 'local.tee', 'end'],
+          },
+          {
+            name: 'signedI8Mask',
+            seq: ['local.get', 'i32.const(255)', 'i32.and', 'local.tee', 'end'],
+          },
+          { name: 'zeroBitValue', seq: ['i32.const(0)', 'end'] },
+        ],
+        { optimize: true }
+      );
+    });
+    it('removes masks before left shifts when masked bits shift out', () => {
+      const m = new Module('shiftMask');
+      const cases = [];
+      for (const type of ['i32', 'u32'] as const) {
+        const T = (f: any) => f.types[type] as any;
+        cases.push({
+          name: `${type}_u8`,
+          seq: ['local.get', 'i32.const(24)', 'i32.shl', 'local.tee', 'end'],
+        });
+        m.fn(`${type}_u8`, [type], type, (f, a) => [T(f).shl(T(f).and(a, T(f).const(0xff)), 24)]);
+        cases.push({
+          name: `${type}_keep`,
+          seq: [
+            'local.get',
+            'i32.const(255)',
+            'i32.and',
+            'i32.const(16)',
+            'i32.shl',
+            'local.tee',
+            'end',
+          ],
+        });
+        m.fn(`${type}_keep`, [type], type, (f, a) => [T(f).shl(T(f).and(a, T(f).const(0xff)), 16)]);
+      }
+      for (const type of ['i64', 'u64'] as const) {
+        const T = (f: any) => f.types[type] as any;
+        cases.push({
+          name: `${type}_u16`,
+          seq: ['local.get', 'i64.const(48)', 'i64.shl', 'local.tee', 'end'],
+        });
+        m.fn(`${type}_u16`, [type], type, (f, a) => [
+          T(f).shl(T(f).and(a, T(f).const(0xffffn)), 48),
+        ]);
+        cases.push({
+          name: `${type}_keep`,
+          seq: [
+            'local.get',
+            'i64.const(65535)',
+            'i64.and',
+            'i64.const(32)',
+            'i64.shl',
+            'local.tee',
+            'end',
+          ],
+        });
+        m.fn(`${type}_keep`, [type], type, (f, a) => [
+          T(f).shl(T(f).and(a, T(f).const(0xffffn)), 32),
+        ]);
+      }
+      checkReport(m, cases, { optimize: true });
+    });
+    it('skips redundant source normalization for narrowing small-int casts', () => {
+      const m = new Module('smallNarrowCast');
+      m.fn('u8_from_i16', ['i16'], 'u8', (f, a) => [f.types.u8.fromN('i16', a)]);
+      m.fn('i8_from_u16', ['u16'], 'i8', (f, a) => [f.types.i8.fromN('u16', a)]);
+      m.fn('u8_cast_i8', ['i8'], 'u8', (f, a) => [f.types.u8.castFrom('i8', a)]);
+      m.fn('u16_from_i8', ['i8'], 'u16', (f, a) => [f.types.u16.fromN('i8', a)]);
+      checkReport(
+        m,
+        [
+          {
+            name: 'i8_from_u16',
+            seq: [
+              'local.get',
+              'i32.const(24)',
+              'i32.shl',
+              'i32.const(24)',
+              'i32.shr_s',
+              'local.tee',
+              'end',
+            ],
+          },
+          {
+            name: 'u16_from_i8',
+            seq: [
+              'local.get',
+              'i32.const(24)',
+              'i32.shl',
+              'i32.const(24)',
+              'i32.shr_s',
+              'i32.const(65535)',
+              'i32.and',
+              'local.tee',
+              'end',
+            ],
+          },
+          {
+            name: 'u8_cast_i8',
+            seq: ['local.get', 'i32.const(255)', 'i32.and', 'local.tee', 'end'],
+          },
+          {
+            name: 'u8_from_i16',
+            seq: ['local.get', 'i32.const(255)', 'i32.and', 'local.tee', 'end'],
+          },
+        ],
+        { lowerSmallInt: true }
+      );
+    });
+    it('folds comparisons decided by value ranges', () => {
+      const m = new Module('rangeCmp').mem('buf32', array('u32', {}, 1));
+      m.fn('loadLt256', [], 'u32', (f) => {
+        const { u32 } = f.types;
+        return [u32.lt(f.memory.buf32.as8('u32')[0].get(), u32.const(256))];
+      });
+      m.fn('loadGe256', [], 'u32', (f) => {
+        const { u32 } = f.types;
+        return [u32.ge(f.memory.buf32.as8('u32')[0].get(), u32.const(256))];
+      });
+      m.fn('loadEq256', [], 'u32', (f) => {
+        const { u32 } = f.types;
+        return [u32.eq(f.memory.buf32.as8('u32')[0].get(), u32.const(256))];
+      });
+      m.fn('boolLe1', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        return [u32.le(u32.lt(a, b), u32.const(1))];
+      });
+      m.fn('boolEqZero', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        return [u32.eq(u32.lt(a, b), u32.const(0))];
+      });
+      m.fn('boolEqOne', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        return [u32.eq(u32.lt(a, b), u32.const(1))];
+      });
+      m.fn('boolNeZero', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        return [u32.ne(u32.lt(a, b), u32.const(0))];
+      });
+      m.fn('boolNeOne', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        return [u32.ne(u32.lt(a, b), u32.const(1))];
+      });
+      m.fn('maskedEqOne', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.eq(u32.and(a, u32.const(0x80)), u32.const(1))];
+      });
+      m.fn('maskedNeOne', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.ne(u32.and(a, u32.const(0x80)), u32.const(1))];
+      });
+      checkReport(
+        m,
+        [
+          { name: 'boolEqOne', seq: ['local.get', 'local.get', 'i32.lt_u', 'local.tee', 'end'] },
+          { name: 'boolEqZero', seq: ['local.get', 'local.get', 'i32.ge_u', 'local.tee', 'end'] },
+          { name: 'boolLe1', seq: ['i32.const(1)', 'end'] },
+          { name: 'boolNeOne', seq: ['local.get', 'local.get', 'i32.ge_u', 'local.tee', 'end'] },
+          { name: 'boolNeZero', seq: ['local.get', 'local.get', 'i32.lt_u', 'local.tee', 'end'] },
+          { name: 'loadEq256', seq: ['i32.const(0)', 'end'] },
+          { name: 'loadGe256', seq: ['i32.const(0)', 'end'] },
+          { name: 'loadLt256', seq: ['i32.const(1)', 'end'] },
+          { name: 'maskedEqOne', seq: ['i32.const(0)', 'end'] },
+          { name: 'maskedNeOne', seq: ['i32.const(1)', 'end'] },
+        ],
+        { optimize: true }
+      );
+    });
+    it('folds eqz decided by facts without removing data selects', () => {
+      const m = new Module('eqzFacts');
+      m.fn('zeroBit', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.eqz(u32.and(u32.shl(a, 1), u32.const(1)))];
+      });
+      m.fn('nonzeroBit', ['u32'], 'u32', (f, a) => {
+        const { u32 } = f.types;
+        return [u32.eqz(u32.or(u32.shl(a, 1), u32.const(1)))];
+      });
+      m.fn('selectNonzero', ['u32'], 'u32', (f, c) => {
+        const { u32 } = f.types;
+        return [u32.eqz(u32.select(c, u32.const(1), u32.const(2)))];
+      });
+      m.fn('selectRangeCmp', ['u32'], 'u32', (f, c) => {
+        const { u32 } = f.types;
+        return [u32.eq(u32.select(c, u32.const(1), u32.const(2)), u32.const(0))];
+      });
+      const fns = wasmFns(m, { optimize: true, wasmTee: false });
+      deepStrictEqual(fns.zeroBit, [{ TAG: 'i32.const', data: 1n }, { TAG: 'end' }]);
+      deepStrictEqual(fns.nonzeroBit, [{ TAG: 'i32.const', data: 0n }, { TAG: 'end' }]);
+      deepStrictEqual(fns.selectNonzero, [
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'i32.const', data: 2n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'select' },
+        { TAG: 'i32.eqz' },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.selectRangeCmp, [
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'i32.const', data: 2n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'select' },
+        { TAG: 'i32.eqz' },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'end' },
+      ]);
+    });
+    it('removes redundant signed subword normalization', () => {
+      const m = new Module('signNorm');
+      const cases = [];
+      for (const { type, shift } of [
+        { type: 'i32', shift: 24 },
+        { type: 'i32', shift: 16 },
+        { type: 'i64', shift: 48 },
+      ] as const) {
+        const name = `${type}_${shift}`;
+        cases.push({
+          name,
+          seq: [
+            'local.get',
+            `${type}.const(${shift})`,
+            `${type}.shl`,
+            `${type}.const(${shift})`,
+            `${type}.shr_s`,
+            'local.tee',
+            'end',
+          ],
+        });
+        m.fn(name, [type], type, (f, v) => {
+          const T = f.types[type] as any;
+          const once = T.shr(T.shl(v, shift), shift);
+          return [T.shr(T.shl(once, shift), shift)];
+        });
+      }
+      checkReport(m, cases, { optimize: true });
+    });
+    it('folds no-wrap address constants into memory offsets', () => {
+      const m = new Module('memOffset').mem('buf', array('u32', {}, 1024));
+      m.fn('safe', ['u32'], 'u32', (f, pos) => {
+        const { u32 } = f.types;
+        const base = u32.shl(u32.and(pos, u32.const(0xff)), 2);
+        return [f.memory.buf.as8('u32')[u32.add(base, u32.const(16))].get()];
+      });
+      m.fn('safeBlock', ['u32'], 'u32', (f, pos) => {
+        const { u32 } = f.types;
+        const base = u32.shl(u32.and(pos, u32.const(0xff)), 2);
+        return f.block([base], (addr) => [
+          f.memory.buf.as8('u32')[u32.add(addr, u32.const(16))].get(),
+        ]);
+      });
+      m.fn('safeMul', ['u32'], 'u32', (f, pos) => {
+        const { u32 } = f.types;
+        const base = u32.mul(u32.and(pos, u32.const(0xff)), u32.const(3));
+        return [f.memory.buf.as8('u32')[u32.add(base, u32.const(16))].get()];
+      });
+      m.fn('unsafe', ['u32'], 'u32', (f, pos) => {
+        const { u32 } = f.types;
+        return [f.memory.buf.as8('u32')[u32.add(pos, u32.const(16))].get()];
+      });
+      m.fn('unsafeMul', ['u32'], 'u32', (f, pos) => {
+        const { u32 } = f.types;
+        const base = u32.mul(pos, u32.const(3));
+        return [f.memory.buf.as8('u32')[u32.add(base, u32.const(16))].get()];
+      });
+      const fns = wasmFns(m, { optimize: true, lowerWasm: true, wasmTee: false });
+      deepStrictEqual(fns.safe, [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.const', data: 255n },
+        { TAG: 'i32.and' },
+        { TAG: 'i32.const', data: 2n },
+        { TAG: 'i32.shl' },
+        {
+          TAG: 'i32.load8_u',
+          data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
+        },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.safeBlock, [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.const', data: 255n },
+        { TAG: 'i32.and' },
+        { TAG: 'i32.const', data: 2n },
+        { TAG: 'i32.shl' },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'block', data: 'void', hoist: [1] },
+        { TAG: 'local.get', data: 1n },
+        {
+          TAG: 'i32.load8_u',
+          data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
+        },
+        { TAG: 'local.tee', data: 2n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.safeMul, [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.const', data: 255n },
+        { TAG: 'i32.and' },
+        { TAG: 'i32.const', data: 3n },
+        { TAG: 'i32.mul' },
+        {
+          TAG: 'i32.load8_u',
+          data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
+        },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.unsafe, [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.const', data: 16n },
+        { TAG: 'i32.add' },
+        {
+          TAG: 'i32.load8_u',
+          data: { align: 0, offset: 0, swapEndianness: undefined, trustedAlign: true },
+        },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(fns.unsafeMul, [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.const', data: 3n },
+        { TAG: 'i32.mul' },
+        { TAG: 'i32.const', data: 16n },
+        { TAG: 'i32.add' },
+        {
+          TAG: 'i32.load8_u',
+          data: { align: 0, offset: 0, swapEndianness: undefined, trustedAlign: true },
+        },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'end' },
+      ]);
+    });
+    it('uses tee for call result tails in Wasm and JS', () => {
+      const mod = new Module('callTail')
+        .importFn('inc', ['u32'], 'u32', undefined, 'custom')
+        .fn('run', ['u32'], 'u32', (f, x) => f.functions.inc.call(x));
+      const wasmReport = opReport();
+      const jsReport = opReport();
+      toWasm(mod, { opNgrams: wasmReport } as any);
+      toJs(mod, { opNgrams: jsReport } as any);
+      deepStrictEqual(wasmReport.ops, { 'local.get': 1, call: 1, 'local.tee': 1, end: 1 });
+      deepStrictEqual(jsReport.ops, { 'local.get': 1, call: 1, 'local.tee': 1, end: 1 });
+      deepStrictEqual(exec(toJs(mod), { custom: { inc: (x: number) => x + 1 } }).run(41), 42);
+    });
   });
   describe('Memory', () => {
-    should('Basic', () => {
+    it('Basic', () => {
       const m = new Module('memTest')
         .mem('memSegment1', array('u32', {}, 3))
         .mem('memSegment2', array('u32', {}, 4))
@@ -121,7 +1509,7 @@ describe('Codegen', () => {
         deepStrictEqual(mod.test(3, 2), [5, 11]);
       });
     });
-    should('Store', () => {
+    it('Store', () => {
       // Test that store actually works
       const m = new Module('memTest')
         .mem('memSegment1', array('u32', {}, 3))
@@ -152,7 +1540,7 @@ describe('Codegen', () => {
         deepStrictEqual(view2.getInt32(4, true), 11);
       });
     });
-    should('load8/store8', () => {
+    it('load8/store8', () => {
       for (const type of ['i32', 'u32', 'i64', 'u64']) {
         const m = new Module('basicTest');
         m.mem('mem', array(type, {}, 7));
@@ -326,7 +1714,7 @@ describe('Codegen', () => {
         });
       }
     });
-    should('fill', () => {
+    it('fill', () => {
       const mod = new Module('fill')
         .mem('state', array('u32', {}, 16))
         .mem('stateSimd', array('u32', {}, 4, 16))
@@ -377,7 +1765,7 @@ describe('Codegen', () => {
         check(new Uint8Array(64));
       });
     });
-    should('copy', () => {
+    it('copy', () => {
       const mod = new Module('fill')
         .mem('src', array('u32', {}, 16))
         .mem('dst', array('u32', {}, 16))
@@ -549,7 +1937,7 @@ describe('Codegen', () => {
         }
       });
     });
-    should('swap', () => {
+    it('swap', () => {
       const mswap = new Module('swap')
         .mem('input32', array('u32', {}, 1))
         .mem('input64', array('u64', {}, 1))
@@ -652,7 +2040,7 @@ describe('Codegen', () => {
         );
       });
     });
-    should('slices', () => {
+    it('slices', () => {
       for (const swapEndianness of [false, true]) {
         for (const type of ['u32', 'u64', 'i32', 'i64']) {
           const c = swapEndianness ? CODERS_BE[type] : CODERS[type];
@@ -785,12 +2173,12 @@ describe('Codegen', () => {
         const args = [...(node.args || []).map((i) => fmt(f, f.rawFn.byIdx(i))), ...opts];
         return `${node.type}.${node.op}(${args.join(', ')})`;
       };
-      should('collapse', () => {
+      it('collapse', () => {
         // Array collapse
         deepStrictEqual(array(array('u32', {}, 8), {}, 64), array('u32', {}, 64, 8));
         deepStrictEqual(array(array('u32', {}, 16, 8), {}, 64), array('u32', {}, 64, 16, 8));
       });
-      should('allocateMemSpec', () => {
+      it('allocateMemSpec', () => {
         const x = struct(fields);
         const allocated = memory.allocateMemSpec(1, x);
         deepStrictEqual(memory.getRegionInfoPath(allocated.pre, 'chunksDone'), {
@@ -1722,7 +3110,7 @@ describe('Codegen', () => {
         });
         deepStrictEqual(allocated.pos, 15296);
       });
-      should('memoryProxy', () => {
+      it('memoryProxy', () => {
         const memOpsMock: MemOps = (f: any, name: string, region: RegionExpr): MemHandle => {
           let suf = '';
           if (region.view && (region.view as any).addr === 'byte') {
@@ -1963,7 +3351,7 @@ describe('Codegen', () => {
         throws(() => proxy.state[8]);
         proxy.state[7];
       });
-      should('basic', () => {
+      it('basic', () => {
         let called = false;
 
         const mod = new Module('wat')
@@ -2262,7 +3650,7 @@ describe('Codegen', () => {
         toJs(mod);
         deepStrictEqual(called, true);
       });
-      should('nested', () => {
+      it('nested', () => {
         const x = array(struct({ rc: array('u64', {}, 24) }), {}, 128);
         const allocated = memory.allocateMemSpec(0, x);
         deepStrictEqual(memory.getRegionInfoPath(allocated.pre, 0, 'rc'), {
@@ -2415,7 +3803,7 @@ describe('Codegen', () => {
           pos: { base: 16, baseMul: [], syms: [{}], coeffs: [224] },
         });
       });
-      should('batch info', () => {
+      it('batch info', () => {
         const x2 = array(
           struct({ counter: 'u64', state: array('u64', {}, 25) }),
           { batch: true },
@@ -2723,7 +4111,7 @@ describe('Codegen', () => {
           subRegions: { '': [0, 32, 1, 32], salt: [0, 8, 1, 8], personalization: [16, 8, 1, 8] },
         });
       });
-      should('struct', () => {
+      it('struct', () => {
         let called = 0;
         const mod = new Module('wat')
           .mem(
@@ -3108,7 +4496,7 @@ describe('Codegen', () => {
         toJs(mod);
         deepStrictEqual(called, 2);
       });
-      should('cast', () => {
+      it('cast', () => {
         let called = 0;
         const mod = new Module('wat')
           .mem(
@@ -3270,7 +4658,7 @@ describe('Codegen', () => {
         toJs(mod);
         deepStrictEqual(called, 2);
       });
-      should('reshape', () => {
+      it('reshape', () => {
         let called = 0;
         const mod = new Module('wat')
           .mem(
@@ -3760,9 +5148,9 @@ describe('Codegen', () => {
                 ],
                 [
                   'i32.fill(u32.const(value=48), u32.const(value=0), u32.const(value=32), name=basic, isMut=true)',
-                  'i32.fill(u32.add(u32.mul(u32.const(value=1), u32.const(value=32)), u32.const(value=16)), u32.const(value=0), u32.const(value=32), name=basic, isMut=true)',
+                  'i32.fill(u32.add(u32.mul(u32.const(value=32), u32.const(value=1)), u32.const(value=16)), u32.const(value=0), u32.const(value=32), name=basic, isMut=true)',
                   'i32.fill(u32.const(value=48), u32.const(value=0), u32.mul(u32.const(value=32), u32.const(value=1)), name=basic, isMut=true)',
-                  'i32.fill(u32.add(u32.mul(u32.const(value=1), u32.const(value=32)), u32.const(value=16)), u32.const(value=0), u32.mul(u32.const(value=32), u32.const(value=1)), name=basic, isMut=true)',
+                  'i32.fill(u32.add(u32.mul(u32.const(value=32), u32.const(value=1)), u32.const(value=16)), u32.const(value=0), u32.mul(u32.const(value=32), u32.const(value=1)), name=basic, isMut=true)',
                 ],
               ]);
 
@@ -3773,7 +5161,7 @@ describe('Codegen', () => {
         toJs(mod);
         deepStrictEqual(called, 2);
       });
-      should('simd', () => {
+      it('simd', () => {
         let called = 0;
         const mod = new Module('wat')
           .batchMem(
@@ -3892,7 +5280,7 @@ describe('Codegen', () => {
         toJs(mod, {});
         deepStrictEqual(called, 1);
       });
-      should('simd2', () => {
+      it('simd2', () => {
         for (const type of ['i32', 'u32', 'u64']) {
           for (const lanes of [2, 4]) {
             for (const endianess of [false, true]) {
@@ -4055,7 +5443,7 @@ describe('Codegen', () => {
           }
         }
       });
-      should('convert', () => {
+      it('convert', () => {
         const mod = new Module('wasm');
         for (const sign of ['i', 'u']) {
           mod
@@ -4210,7 +5598,7 @@ describe('Codegen', () => {
     });
   });
   describe('Optimizer', () => {
-    should('runtime types', () => {
+    it('runtime types', () => {
       const m = runtimeTypes;
       deepStrictEqual(m.i32.add(1, 2), 3);
       deepStrictEqual(m.u32.add(1, 2), 3);
@@ -4227,7 +5615,7 @@ describe('Codegen', () => {
     });
   });
   describe('SIMD', () => {
-    should('extmul', () => {
+    it('extmul', () => {
       const mod = new Module('wasm').fn('process', ['u64', 'u64'], 'void', (f, a, b) => {
         const { u64, u64x2 } = f.types;
         const vA = u64x2.fromN('u64', a);
@@ -4252,7 +5640,7 @@ describe('Codegen', () => {
       }
     });
     describe('rotations', () => {
-      should('rotations(32)', () => {
+      it('rotations(32)', () => {
         for (let shift = 0; shift < 64; shift++) {
           const mod = new Module('wasm')
             .mem('state', array('u32x4', {}, 2))
@@ -4291,7 +5679,7 @@ describe('Codegen', () => {
           });
         }
       });
-      should('rotations(64)', () => {
+      it('rotations(64)', () => {
         for (let shift = 0; shift < 128; shift++) {
           const mod = new Module('wasm')
             .mem('state', array('u64x2', {}, 2))
@@ -4326,7 +5714,7 @@ describe('Codegen', () => {
       });
     });
     describe('lowering', () => {
-      should('lowering', () => {
+      it('lowering', () => {
         const vType = 'u32x4';
         const mod = new Module('wasm')
           .mem('state', array('u32x4', {}, 2)) // 16*2 = 32 bytes
@@ -4356,7 +5744,7 @@ describe('Codegen', () => {
           );
         });
       });
-      should('lowering (2)', () => {
+      it('lowering (2)', () => {
         const vType = 'u32x4';
         const mod = new Module('wasm')
           .mem('state', array('u32x4', {}, 4))
@@ -4381,7 +5769,7 @@ describe('Codegen', () => {
           }
         });
       });
-      should('lowering (3, u64)', () => {
+      it('lowering (3, u64)', () => {
         const vType = 'u64x2';
         const mod = new Module('wasm')
           .mem('state', array('u64x2', {}, 4))
@@ -4407,7 +5795,7 @@ describe('Codegen', () => {
           }
         });
       });
-      should('lowering (4, u64, read)', () => {
+      it('lowering (4, u64, read)', () => {
         const vType = 'u64x2';
         const mod = new Module('wasm')
           .mem('state', array('u64x2', {}, 4))
@@ -4434,7 +5822,7 @@ describe('Codegen', () => {
           }
         });
       });
-      should('lowering (4, u64, extract_lane, replace_lane)', () => {
+      it('lowering (4, u64, extract_lane, replace_lane)', () => {
         const vType = 'u64x2';
         const type = 'u64';
         const mod = new Module('wasm')
@@ -4482,7 +5870,7 @@ describe('Codegen', () => {
           deepStrictEqual(c.decode(mod.segments.state).slice(0, 4), [1n, 0n, 0n, 1n]);
         });
       });
-      should('interleave basic', () => {
+      it('interleave basic', () => {
         for (const lanes of [2, 4, 8, 16]) {
           for (const type of ['i32', 'u32', 'i64', 'u64']) {
             for (const sz of [4, 8, 16, 32]) {
@@ -4559,7 +5947,7 @@ describe('Codegen', () => {
           }
         }
       });
-      should('rol/ror', () => {
+      it('rol/ror', () => {
         const OUT = {};
         for (const type of ['u32', 'u64']) {
           for (let shift = 0; shift < 64; shift++) {
@@ -4619,7 +6007,7 @@ describe('Codegen', () => {
         }
       });
     });
-    should('get/set/store/load', () => {
+    it('get/set/store/load', () => {
       for (const endianess of [false]) {
         for (const type of ['u32', 'u64', 'i32', 'i64']) {
           const vType = minSimdType(type);
@@ -4810,7 +6198,7 @@ describe('Codegen', () => {
         }
       }
     });
-    should('addr', () => {
+    it('addr', () => {
       for (const type of ['u32', 'u64', 'i32', 'i64']) {
         const vType = minSimdType(type);
         const mod = new Module('wasm');
@@ -4914,7 +6302,7 @@ describe('Codegen', () => {
     });
   });
   describe('call', () => {
-    should('basic', () => {
+    it('basic', () => {
       for (const type of ['u32', 'u64']) {
         const mod = new Module('call')
           .mem('state', array(type, {}, 8))
@@ -4969,7 +6357,7 @@ describe('Codegen', () => {
         });
       }
     });
-    should('callIf', () => {
+    it('callIf', () => {
       const C = P.array(null, P.U32LE);
       const mod = new Module('call')
         .mem('state', array('u32', {}, 1))
@@ -5002,7 +6390,7 @@ describe('Codegen', () => {
     });
   });
   describe('loop', () => {
-    should('basic block', () => {
+    it('basic block', () => {
       const type = 'u32';
       const mod = new Module('basicBlock')
         .mem('state', array(type, {}, 2))
@@ -5029,7 +6417,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(mod.segments.state), [13, 12]);
       });
     });
-    should('basic loop', () => {
+    it('basic loop', () => {
       const type = 'u32';
       const mod = new Module('basicLoop')
         .mem('state', array(type, {}, 2))
@@ -5063,7 +6451,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(mod.segments.state), [32, 0]);
       });
     });
-    should('nested block: br_if depth=1 swaps outer', () => {
+    it('nested block: br_if depth=1 swaps outer', () => {
       const TYP = 'u32';
       const mod = new Module('nestedBlockDepth1')
         .mem('state', array(TYP, {}, 2))
@@ -5093,7 +6481,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(m.segments.state), [11, 21]);
       });
     });
-    should('nested loop: continue self (depth=0) vs break outer (depth=1)', () => {
+    it('nested loop: continue self (depth=0) vs break outer (depth=1)', () => {
       const TYP = 'u32';
       const mod = new Module('nestedLoopDepths')
         .mem('state', array(TYP, {}, 2))
@@ -5146,7 +6534,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(m.segments.state), [8, 3]);
       });
     });
-    should('block diamond with guarded br_if assigning two results', () => {
+    it('block diamond with guarded br_if assigning two results', () => {
       const TYP = 'u32';
       const mod = new Module('diamondBlock')
         .mem('state', array(TYP, {}, 2))
@@ -5176,7 +6564,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(m.segments.state), [6, 11]); // slow path fallthrough
       });
     });
-    should('callIf via guard block: single call', () => {
+    it('callIf via guard block: single call', () => {
       const TYP = 'u32';
       const mod = new Module('callIf')
         .mem('state', array(TYP, {}, 1))
@@ -5206,7 +6594,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(m.segments.state), [17]);
       });
     });
-    should('branch yield shape check', () => {
+    it('branch yield shape check', () => {
       const TYP = 'u32';
       const mod = new Module('shapeCheck').fn('tmp', [], 'void', (f) => {
         const T = f.types[TYP];
@@ -5226,7 +6614,772 @@ describe('Codegen', () => {
       });
       toWasm(mod);
     });
-    should('basic2', () => {
+    it('block state saves skip unchanged slots', () => {
+      const mod = new Module('blockStateSaves').fn('run', ['u32'], 'u32', (f, n) => {
+        const { u32 } = f.types;
+        const [i, same] = f.block(
+          [u32.const(0), n],
+          (i, same) => {
+            const next = u32.add(i, u32.const(1));
+            f.brIf(0, u32.lt(next, u32.const(3)), next, same);
+            return [next, same];
+          },
+          true
+        );
+        return [u32.add(i, same)];
+      });
+      deepStrictEqual(exec(toWasm(mod)).run(9), 12);
+      const jsOut = toJs(mod);
+      deepStrictEqual(exec(jsOut).run(9), 12);
+      deepStrictEqual(exec(toJs(mod, { jsStateArray: true })).run(9), 12);
+      deepStrictEqual(
+        jsOut.raw,
+        [
+          '',
+          'const _importsEmbed = {env: {}};',
+          '_imports = {..._importsEmbed,..._imports, env: {..._importsEmbed.env, ..._imports.env}};',
+          '',
+          '',
+          'const __buf = new ArrayBuffer(0);',
+          "if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');",
+          '',
+          '',
+          '',
+          '',
+          'function run(v0) {',
+          '    ',
+          '    let s0 = 0, s1 = v0;',
+          'L0: for (;;) {',
+          'const v3 = ((1 + s0) | 0);',
+          'if ((v3 >>> 0) < 3) {',
+          's0 = v3;continue L0;',
+          '}',
+          's0 = v3;break L0;}',
+          '',
+          'return ((s1 + s0) | 0);',
+          '}',
+          'const instance = { exports: {run, memory: { buffer: __buf }}};',
+          '',
+          ';',
+          'const _exports = instance.exports;',
+          'const buffer = _exports.memory ? _exports.memory.buffer : new ArrayBuffer(0);',
+          'const memoryExport = new Uint8Array(buffer, 0, 0);',
+          'const segments = Object.freeze({});',
+          '',
+          'return Object.freeze({ ..._exports, memory: memoryExport, segments  });',
+        ].join('\n')
+      );
+      const instrs = (opts) =>
+        toMod(mod, opts).wasmMod.functions.find((fn) => fn.name === 'run')!.instructions;
+      deepStrictEqual(instrs({ wasmBlockType: true }), [
+        { TAG: 'i32.const', data: 0n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'loop', data: { inputs: ['i32', 'i32'], outputs: ['i32', 'i32'] }, hoist: [1, 2] },
+        { TAG: 'local.set', data: 2n },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'i32.add' },
+        { TAG: 'local.tee', data: 3n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'i32.const', data: 3n },
+        { TAG: 'i32.lt_u' },
+        { TAG: 'br_if', data: 0n },
+        { TAG: 'drop' },
+        { TAG: 'drop' },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'end' },
+        { TAG: 'drop' },
+        { TAG: 'local.tee', data: 1n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'i32.add' },
+        { TAG: 'local.tee', data: 4n },
+        { TAG: 'end' },
+      ]);
+      deepStrictEqual(instrs({ wasmBlockType: false }), [
+        { TAG: 'i32.const', data: 0n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'local.set', data: 2n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'loop', data: 'void', hoist: [1, 2] },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'i32.add' },
+        { TAG: 'local.set', data: 3n },
+        { TAG: 'block', data: 'void' },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'i32.const', data: 3n },
+        { TAG: 'i32.ge_u' },
+        { TAG: 'br_if', data: 0n },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'br', data: 1n },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'i32.add' },
+        { TAG: 'local.tee', data: 4n },
+        { TAG: 'end' },
+      ]);
+    });
+    it('block state aliases survive split helpers', () => {
+      const mod = new Module('splitBlockStateAliases').fn('run', ['u32'], 'u32', (f, n) => {
+        const { u32 } = f.types;
+        const [i, same] = f.block(
+          [u32.const(0), n],
+          (i, same) => {
+            const next = u32.add(i, u32.const(1));
+            f.brIf(0, u32.lt(next, u32.const(3)), next, same);
+            return [next, same];
+          },
+          true
+        );
+        return [u32.add(i, same)];
+      });
+      const jsOut = toJs(mod, { jsOpsPerFn: 1 });
+      deepStrictEqual(exec(jsOut).run(9), 12);
+      deepStrictEqual(
+        jsOut.raw,
+        [
+          '',
+          'const _importsEmbed = {env: {}};',
+          '_imports = {..._importsEmbed,..._imports, env: {..._importsEmbed.env, ..._imports.env}};',
+          '',
+          '',
+          'const __buf = new ArrayBuffer(0);',
+          "if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');",
+          '',
+          '',
+          'function __awasm_run_part0(v1){',
+          'const v3 = ((1 + v1) | 0);',
+          'return {v3};',
+          '}',
+          '',
+          'function run(v0) {',
+          '    ',
+          '    let s0 = 0, s1 = v0;',
+          'L0: for (;;) {',
+          'const {v3} = __awasm_run_part0(s0);',
+          'if ((v3 >>> 0) < 3) {',
+          's0 = v3;continue L0;',
+          '}',
+          's0 = v3;break L0;}',
+          '',
+          'return ((s1 + s0) | 0);',
+          '}',
+          'const instance = { exports: {run, memory: { buffer: __buf }}};',
+          '',
+          ';',
+          'const _exports = instance.exports;',
+          'const buffer = _exports.memory ? _exports.memory.buffer : new ArrayBuffer(0);',
+          'const memoryExport = new Uint8Array(buffer, 0, 0);',
+          'const segments = Object.freeze({});',
+          '',
+          'return Object.freeze({ ..._exports, memory: memoryExport, segments  });',
+        ].join('\n')
+      );
+    });
+    it('block state control exits stay in parent split function', () => {
+      const mod = new Module('splitBlockStateBreak').fn(
+        'run',
+        ['u32', 'u32', 'u32', 'u32', 'u32'],
+        'u32',
+        (f, cond, a, b, c, d) => {
+          const { u32 } = f.types;
+          const out = f.block([a, b, c, d], (x, y, z, w) => {
+            const inner = f.block([x, y, z, w], (i, j, k, l) => {
+              f.brIf(1, cond, u32.add(l, u32.const(1)), i, l, u32.add(k, u32.const(2)));
+              return [u32.add(i, l), j, k, l];
+            });
+            return inner;
+          });
+          return [out.reduce((h, v) => u32.add(u32.mul(h, u32.const(131)), v), u32.const(0))];
+        }
+      );
+      for (const opts of [{ jsOpsPerFn: 1 }, { jsOpsPerFn: 1, jsStateArray: true }]) {
+        const out = exec(toJs(mod, opts));
+        deepStrictEqual([out.run(0, 1, 2, 3, 4), out.run(1, 1, 2, 3, 4)], [11275174, 11258145]);
+      }
+      const voidMod = new Module('splitVoidBlockState').fn(
+        'run',
+        ['u32', 'u32', 'u32', 'u32', 'u32'],
+        'u32',
+        (f, mask, a, b, c, d) => {
+          const { u32 } = f.types;
+          const out = f.block([a, b, c, d], (x, y, z, w) => {
+            const inner = f.block([x, y, z, w], (i, j, k, l) => {
+              f.brIf(0, u32.and(mask, u32.const(1)), u32.add(i, l), j, k, l);
+              f.brIf(
+                1,
+                u32.and(mask, u32.const(2)),
+                u32.mul(k, u32.const(6)),
+                u32.add(u32.mul(l, u32.const(3)), i),
+                l,
+                u32.add(l, u32.mul(k, u32.const(7)))
+              );
+              return [
+                u32.sub(i, u32.const(1)),
+                u32.mul(l, u32.const(6)),
+                u32.mul(l, u32.const(6)),
+                l,
+              ];
+            });
+            return inner;
+          });
+          return [out.reduce((h, v) => u32.add(u32.mul(h, u32.const(131)), v), u32.const(0))];
+        }
+      );
+      for (const opts of [
+        { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 },
+        { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1, jsStateArray: true },
+      ]) {
+        const out = exec(toJs(voidMod, opts));
+        deepStrictEqual(
+          [0, 1, 2, 3].map((mask) => out.run(mask, 5, 5, 6, 6)),
+          [9614882, 24815598, 81326813, 24815598]
+        );
+      }
+    });
+    it('non-typed optimized branch state keeps removed arg identity', () => {
+      const mod = new Module('voidOptimizedBranchState').fn(
+        'run',
+        ['u32', 'u32', 'u32', 'u32', 'u32', 'u32'],
+        ['u32', 'u32', 'u32', 'u32', 'u32', 'u32'],
+        (f, mask, a, b, c, d, e) => {
+          const { u32 } = f.types;
+          const out = f.block(
+            [u32.const(0), a, b, c, d, e],
+            (i, s0, s1, s2, s3, s4) => {
+              const next = u32.add(i, u32.const(1));
+              const inner = f.block([s0, s1, s2, s3, s4], (x0, x1, x2, x3, x4) => {
+                f.brIf(
+                  0,
+                  u32.and(mask, u32.const(2)),
+                  u32.mul(x2, u32.const(3)),
+                  x0,
+                  x1,
+                  x4,
+                  u32.sub(x0, u32.const(7))
+                );
+                return [
+                  u32.add(x0, x1),
+                  u32.mul(x0, u32.const(4)),
+                  x1,
+                  u32.mul(x0, u32.const(4)),
+                  u32.add(u32.mul(x4, u32.const(8)), x2),
+                ];
+              });
+              f.brIf(
+                0,
+                u32.lt(next, u32.const(3)),
+                next,
+                u32.add(inner[4], inner[1]),
+                u32.mul(inner[0], u32.const(5)),
+                inner[3],
+                inner[0],
+                u32.xor(inner[1], inner[2])
+              );
+              return [
+                next,
+                u32.add(inner[2], u32.const(9)),
+                u32.sub(inner[2], u32.const(7)),
+                inner[3],
+                u32.mul(inner[3], u32.const(6)),
+                inner[3],
+              ];
+            },
+            true
+          );
+          return out;
+        }
+      );
+      const variants = [
+        toWasm(mod, { wasmBlockType: false, wasmTee: false }),
+        toJs(mod, { wasmBlockType: false, wasmTee: false }),
+        toJs(mod, { wasmBlockType: false, wasmTee: false, jsStateArray: true }),
+        toJs(mod, { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 }),
+      ];
+      for (const variant of variants)
+        deepStrictEqual(exec(variant).run(2, 4, 4, 4, 6, 5), [3, 84, 68, 61, 366, 61]);
+    });
+    it('block state multi-digit names save in parallel', () => {
+      const mod = new Module('wideBlockStateSwap').fn('run', ['u32'], 'u32', (f, cond) => {
+        const { u32 } = f.types;
+        const init = Array.from({ length: 12 }, (_, i) => u32.const(i + 1));
+        const out = f.block(init, (...s) => {
+          f.brIf(0, cond, s[0], s[10], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[1], s[11]);
+          return s;
+        });
+        return [out.reduce((h, v) => u32.add(u32.mul(h, u32.const(131)), v), u32.const(0))];
+      });
+      const variants = [
+        (m) => exec(toWasm(m, { wasmBlockType: true })),
+        (m) => exec(toWasm(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { wasmBlockType: true })),
+        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { wasmBlockType: true, jsStateArray: true })),
+        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true })),
+        (m) => exec(toJs(m, { wasmBlockType: true, jsOpsPerFn: 1 })),
+        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 })),
+        (m) => exec(toJs(m, { wasmBlockType: true, jsStateArray: true, jsOpsPerFn: 1 })),
+        (m) =>
+          exec(
+            toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true, jsOpsPerFn: 1 })
+          ),
+      ];
+      for (const compile of variants) {
+        const out = compile(mod);
+        deepStrictEqual([out.run(0), out.run(1)], [1269449710, -383548860]);
+      }
+    });
+    it('split helpers carry reassigned block outputs', () => {
+      const mod = new Module('splitCarryBlockOutputs').fn(
+        'run',
+        ['u32', 'u32', 'u32', 'u32', 'u32', 'u32'],
+        'u32',
+        (f, cond, a, b, c, d, e) => {
+          const { u32 } = f.types;
+          const out = f.block([a, b, c, d, e], (x0, x1, x2, x3, x4) => {
+            f.brIf(0, cond, u32.mul(x2, u32.const(3)), x0, x1, x4, u32.sub(x0, u32.const(7)));
+            return [
+              u32.add(x0, x1),
+              u32.mul(x0, u32.const(4)),
+              x1,
+              u32.mul(x0, u32.const(4)),
+              u32.add(u32.mul(x4, u32.const(8)), x2),
+            ];
+          });
+          return [out.reduce((h, v) => u32.add(u32.mul(h, u32.const(131)), v), u32.const(0))];
+        }
+      );
+      const variants = [
+        (m) => exec(toWasm(m, { wasmBlockType: true })),
+        (m) => exec(toWasm(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { wasmBlockType: true })),
+        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true })),
+        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 })),
+        (m) =>
+          exec(
+            toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true, jsOpsPerFn: 1 })
+          ),
+      ];
+      const cases = [
+        [[0, 1, 2, 3, 4, 5], 892527016],
+        [[1, 1, 2, 3, 4, 5], -1642184945],
+        [[0, 4, 4, 4, 6, 5], -1902927688],
+        [[2, 4, 4, 4, 6, 5], -751906584],
+      ];
+      for (const compile of variants) {
+        const out = compile(mod);
+        deepStrictEqual(
+          cases.map(([args]) => out.run(...args)),
+          cases.map(([, exp]) => exp)
+        );
+      }
+    });
+    it('block state-array split helpers keep function names', () => {
+      const mod = new Module('stateArraySplitFunctionNames')
+        .importFn('v1', ['u32'], 'u32', undefined, 'env')
+        .fn('run', ['u32'], 'u32', (f, x) => {
+          const { u32 } = f.types;
+          const [out] = f.block([x], (s) => {
+            const [first] = f.functions.v1.call(s);
+            const [second] = f.functions.v1.call(u32.add(first, u32.const(1)));
+            return [second];
+          });
+          return [out];
+        });
+      const imports = { env: { v1: (x: number) => x + 10 } };
+      deepStrictEqual(exec(toWasm(mod), imports).run(1), 22);
+      deepStrictEqual(exec(toJs(mod, { jsStateArray: true, jsOpsPerFn: 1 }), imports).run(1), 22);
+    });
+    it('block state locals do not shadow imported function names', () => {
+      const mod = new Module('blockStateFunctionNameCollision')
+        .importFn('s1', ['u32'], 'u32', undefined, 'env')
+        .fn('run', ['u32'], 'u32', (f, x) => {
+          const { u32 } = f.types;
+          const [out] = f.block([x, u32.const(7)], (a, b) => {
+            const [called] = f.functions.s1.call(a);
+            return [u32.add(called, b), b];
+          });
+          return [out];
+        });
+      const imports = { env: { s1: (x: number) => x + 10 } };
+      deepStrictEqual(exec(toWasm(mod), imports).run(1), 18);
+      deepStrictEqual(exec(toJs(mod), imports).run(1), 18);
+    });
+    it('split helper names do not shadow imported functions', () => {
+      const mod = new Module('splitHelperFunctionNameCollision')
+        .importFn('run_part0', ['u32'], 'u32', undefined, 'env')
+        .fn('run', ['u32'], 'u32', (f, x) => {
+          const { u32 } = f.types;
+          const [called] = f.functions.run_part0.call(x);
+          return [u32.add(u32.add(called, u32.const(1)), u32.const(2))];
+        });
+      const imports = { env: { run_part0: (x: number) => x + 10 } };
+      deepStrictEqual(exec(toWasm(mod), imports).run(1), 14);
+      deepStrictEqual(exec(toJs(mod, { jsOpsPerFn: 1 }), imports).run(1), 14);
+    });
+    it('split helpers do not redeclare tee-provided locals', () => {
+      const mod = {
+        memory: { size: 0, export: true },
+        functions: [
+          {
+            name: 'run',
+            export: true,
+            inputs: ['i32', 'i32'],
+            outputs: ['i32'],
+            locals: [{ count: 3, type: 'i32' }],
+            instructions: [
+              { TAG: 'local.get', data: 0n },
+              { TAG: 'i32.const', data: 1n },
+              { TAG: 'i32.add' },
+              { TAG: 'local.set', data: 4n },
+              { TAG: 'local.get', data: 4n },
+              { TAG: 'local.get', data: 1n },
+              { TAG: 'local.tee', data: 2n },
+              { TAG: 'i32.add' },
+              { TAG: 'local.get', data: 0n },
+              { TAG: 'i32.add' },
+              { TAG: 'local.get', data: 2n },
+              { TAG: 'i32.add' },
+              { TAG: 'local.set', data: 3n },
+              { TAG: 'local.get', data: 3n },
+              { TAG: 'end' },
+            ],
+          },
+        ],
+      };
+      const opts = { jsOpsPerFn: 1 };
+      const code = wrapModule(mod as any, createJS(mod as any, {}, opts), {}, {}, opts);
+      deepStrictEqual(exec(code).run(3, 4), 15);
+      deepStrictEqual(
+        [
+          code.raw.match(/function __awasm_run_part1[^]*?\n}/)?.[0],
+          code.raw.match(/function __awasm_run_part0[^]*?\n}/)?.[0],
+        ],
+        [
+          [
+            'function __awasm_run_part1(v0, v1, v4){',
+            'const v2 = v1;',
+            'const v3 = ((v2 + ((v0 + ((v2 + v4) | 0)) | 0)) | 0);',
+            'return {v3};',
+            '}',
+          ].join('\n'),
+          [
+            'function __awasm_run_part0(v0, v1){',
+            'const v4 = ((1 + v0) | 0);',
+            'return __awasm_run_part1(v0, v1, v4);',
+            '}',
+          ].join('\n'),
+        ]
+      );
+    });
+    it('wrapper locals do not shadow exported function names', () => {
+      for (const name of ['buffer', 'memoryExport', '_importsEmbed', 'Object', 'class']) {
+        const mod = new Module(`wrapperCollision_${name}`).fn(name, ['u32'], 'u32', (f, x) =>
+          f.types.u32.add(x, f.types.u32.const(6))
+        );
+        deepStrictEqual(exec(toWasm(mod))[name](4), 10);
+        deepStrictEqual(exec(toJs(mod))[name](4), 10);
+      }
+    });
+    it('numeric globals and reserved words do not shadow exported function names', () => {
+      const names = [
+        'NaN',
+        'Infinity',
+        'Number',
+        'enum',
+        'super',
+        'instanceof',
+        'true',
+        'false',
+        'null',
+        'implements',
+        'interface',
+        'package',
+        'private',
+        'protected',
+        'public',
+        'static',
+        'eval',
+        'arguments',
+      ];
+      for (const name of names) {
+        const mod = new Module(`numericCollision_${name}`)
+          .fn(name, ['u32'], 'u32', (f, x) => f.types.u32.add(x, f.types.u32.const(1)))
+          .fn('nan', [], 'f64', (f) => f.types.f64.const(Number.NaN))
+          .fn('inf', [], 'f64', (f) => f.types.f64.const(Number.POSITIVE_INFINITY))
+          .fn('isnan', [], 'u32', (f) => f.types.f64.isNaN(f.types.f64.const(Number.NaN)));
+        const wasm = exec(toWasm(mod));
+        const jsCode = toJs(mod);
+        const js = exec(jsCode);
+        deepStrictEqual(
+          [
+            wasm[name](5),
+            Number.isNaN(wasm.nan()),
+            Number.isNaN(js.nan()),
+            wasm.inf(),
+            js.inf(),
+            wasm.isnan(),
+            js.isnan(),
+          ],
+          [6, true, true, Infinity, Infinity, 1, 1]
+        );
+        deepStrictEqual(
+          typeof new Function('_imports', 'pool', `"use strict";\n${jsCode.raw}`),
+          'function'
+        );
+      }
+    });
+    it('block state hoists common conditional save', () => {
+      const mod = new Module('blockStateCommonSave').fn('run', ['u32'], 'u32', (f, n) => {
+        const { u32 } = f.types;
+        const init = [
+          u32.const(0),
+          u32.const(1),
+          u32.const(2),
+          u32.const(3),
+          u32.const(4),
+          u32.const(5),
+          u32.const(6),
+          u32.const(7),
+        ];
+        const out = f.block(
+          init,
+          (...s) => {
+            const next = u32.add(s[0], u32.const(1));
+            const vals = [next, ...s.slice(1).map((v) => u32.add(v, next))];
+            f.brIf(0, u32.lt(next, n), ...vals);
+            return vals;
+          },
+          true
+        );
+        return [out.reduce((a, b) => u32.add(a, b))];
+      });
+      const jsOut = toJs(mod);
+      deepStrictEqual([exec(toWasm(mod)).run(1), exec(toWasm(mod)).run(3)], [36, 73]);
+      deepStrictEqual([exec(jsOut).run(1), exec(jsOut).run(3)], [36, 73]);
+      deepStrictEqual(
+        jsOut.raw,
+        [
+          '',
+          'const _importsEmbed = {env: {}};',
+          '_imports = {..._importsEmbed,..._imports, env: {..._importsEmbed.env, ..._imports.env}};',
+          '',
+          '',
+          'const __buf = new ArrayBuffer(0);',
+          "if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');",
+          '',
+          '',
+          '',
+          '',
+          'function run(v0) {',
+          '    ',
+          '    let s0 = 0, s1 = 1, s2 = 2, s3 = 3, s4 = 4, s5 = 5, s6 = 6, s7 = 7;',
+          'L0: for (;;) {',
+          'const v9 = ((1 + s0) | 0);',
+          'const v10 = ((v9 + s1) | 0);',
+          'const v11 = ((v9 + s2) | 0);',
+          'const v12 = ((v9 + s3) | 0);',
+          'const v13 = ((v9 + s4) | 0);',
+          'const v14 = ((v9 + s5) | 0);',
+          'const v15 = ((v9 + s6) | 0);',
+          'const v16 = ((v9 + s7) | 0);',
+          'const __awasm_cond0 = (v9 >>> 0) < (v0 >>> 0);',
+          's0 = v9;',
+          's1 = v10;',
+          's2 = v11;',
+          's3 = v12;',
+          's4 = v13;',
+          's5 = v14;',
+          's6 = v15;',
+          's7 = v16;',
+          'if (__awasm_cond0) {',
+          'continue L0;',
+          '}',
+          'break L0;}',
+          '',
+          'return ((((((((((((((s7 + s6) | 0) + s5) | 0) + s4) | 0) + s3) | 0) + s2) | 0) + s1) | 0) + s0) | 0);',
+          '}',
+          'const instance = { exports: {run, memory: { buffer: __buf }}};',
+          '',
+          ';',
+          'const _exports = instance.exports;',
+          'const buffer = _exports.memory ? _exports.memory.buffer : new ArrayBuffer(0);',
+          'const memoryExport = new Uint8Array(buffer, 0, 0);',
+          'const segments = Object.freeze({});',
+          '',
+          'return Object.freeze({ ..._exports, memory: memoryExport, segments  });',
+        ].join('\n')
+      );
+    });
+    it('block state skips all-unchanged branch assignments', () => {
+      const branchIf = new Module('identityBranchIf').fn('run', ['u32'], 'u32', (f, n) => {
+        const { u32 } = f.types;
+        const [same] = f.block([n], (same) => {
+          f.brIf(0, u32.eq(same, u32.const(0)), same);
+          return [u32.add(same, u32.const(1))];
+        });
+        return [same];
+      });
+      const branch = new Module('identityBranch').fn('run', ['u32'], 'u32', (f, n) => {
+        const { u32 } = f.types;
+        const [same] = f.block([n], (same) => {
+          f.br(0, same);
+          return [u32.add(same, u32.const(1))];
+        });
+        return [same];
+      });
+      const opts = { wasmBlockType: false, wasmTee: false };
+      for (const compile of [toWasm, toJs]) {
+        const brIf = exec(compile(branchIf, opts));
+        deepStrictEqual([brIf.run(0), brIf.run(2)], [0, 3]);
+        const br = exec(compile(branch, opts));
+        deepStrictEqual([br.run(0), br.run(2)], [0, 2]);
+      }
+      deepStrictEqual(
+        toMod(branchIf, opts).wasmMod.functions.find((fn) => fn.name === 'run')!.instructions,
+        [
+          { TAG: 'local.get', data: 0n },
+          { TAG: 'local.set', data: 1n },
+          { TAG: 'block', data: 'void', hoist: [1] },
+          { TAG: 'local.get', data: 1n },
+          { TAG: 'i32.eqz' },
+          { TAG: 'br_if', data: 0n },
+          { TAG: 'local.get', data: 1n },
+          { TAG: 'i32.const', data: 1n },
+          { TAG: 'i32.add' },
+          { TAG: 'local.tee', data: 2n },
+          { TAG: 'local.set', data: 1n },
+          { TAG: 'end' },
+          { TAG: 'local.get', data: 1n },
+          { TAG: 'end' },
+        ]
+      );
+      deepStrictEqual(
+        toMod(branch, opts).wasmMod.functions.find((fn) => fn.name === 'run')!.instructions,
+        [
+          { TAG: 'local.get', data: 0n },
+          { TAG: 'local.set', data: 1n },
+          { TAG: 'block', data: 'void', hoist: [1] },
+          { TAG: 'br', data: 0n },
+          { TAG: 'local.get', data: 1n },
+          { TAG: 'i32.const', data: 1n },
+          { TAG: 'i32.add' },
+          { TAG: 'local.tee', data: 2n },
+          { TAG: 'local.set', data: 1n },
+          { TAG: 'end' },
+          { TAG: 'local.get', data: 1n },
+          { TAG: 'end' },
+        ]
+      );
+    });
+    it('block state swaps and rotates stay parallel across exits', () => {
+      const variants = [
+        (m) => exec(toWasm(m, { wasmBlockType: true })),
+        (m) => exec(toWasm(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { wasmBlockType: true })),
+        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { jsStateArray: true })),
+        (m) => exec(toJs(m, { jsOpsPerFn: 1 })),
+      ];
+      const check = (mod, cases) => {
+        for (const compile of variants) {
+          const out = compile(mod);
+          deepStrictEqual(
+            cases.map(([args]) => out.run(...args)),
+            cases.map(([, exp]) => exp)
+          );
+        }
+      };
+      const swapBr = new Module('swapBr').fn('run', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        const [x, y] = f.block([a, b], (x, y) => {
+          f.br(0, y, x);
+          return [x, y];
+        });
+        return [u32.add(u32.mul(x, u32.const(10)), y)];
+      });
+      const swapBrIf = new Module('swapBrIf').fn(
+        'run',
+        ['u32', 'u32', 'u32'],
+        'u32',
+        (f, cond, a, b) => {
+          const { u32 } = f.types;
+          const [x, y] = f.block([a, b], (x, y) => {
+            f.brIf(0, cond, y, x);
+            return [x, y];
+          });
+          return [u32.add(u32.mul(x, u32.const(10)), y)];
+        }
+      );
+      const rotate = new Module('fallthroughRotate').fn(
+        'run',
+        ['u32', 'u32', 'u32'],
+        'u32',
+        (f, a, b, c) => {
+          const { u32 } = f.types;
+          const [x, y, z] = f.block([a, b, c], (x, y, z) => [y, z, x]);
+          return [u32.add(u32.mul(x, u32.const(100)), u32.add(u32.mul(y, u32.const(10)), z))];
+        }
+      );
+      const outerBreak = new Module('outerBreakSwap').fn(
+        'run',
+        ['u32', 'u32', 'u32'],
+        'u32',
+        (f, cond, a, b) => {
+          const { u32 } = f.types;
+          const [x, y] = f.block([a, b], (x, y) => {
+            f.block([x, y], (i, j) => {
+              f.brIf(1, cond, j, i);
+              return [i, j];
+            });
+            return [x, y];
+          });
+          return [u32.add(u32.mul(x, u32.const(10)), y)];
+        }
+      );
+      const loopSwap = new Module('loopSwap').fn('run', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        const [i, x, y] = f.block(
+          [u32.const(0), a, b],
+          (i, x, y) => {
+            const next = u32.add(i, u32.const(1));
+            f.brIf(0, u32.lt(next, u32.const(3)), next, y, x);
+            return [next, y, x];
+          },
+          true
+        );
+        return [u32.add(u32.mul(x, u32.const(100)), u32.add(u32.mul(y, u32.const(10)), i))];
+      });
+      check(swapBr, [
+        [[3, 7], 73],
+        [[9, 2], 29],
+      ]);
+      check(swapBrIf, [
+        [[0, 3, 7], 37],
+        [[1, 3, 7], 73],
+      ]);
+      check(rotate, [
+        [[1, 2, 3], 231],
+        [[7, 8, 9], 897],
+      ]);
+      check(outerBreak, [
+        [[0, 4, 8], 48],
+        [[1, 4, 8], 84],
+      ]);
+      check(loopSwap, [
+        [[4, 8], 843],
+        [[2, 9], 923],
+      ]);
+    });
+    it('basic2', () => {
       const type = 'u32';
       const mod = new Module('loopTest')
         .mem('state', array(type, {}, 4))
@@ -5265,7 +7418,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(mod.segments.state), [21, 16, 15, 7]);
       });
     });
-    should('inner block breaks grandparent loop (depth=2)', () => {
+    it('inner block breaks grandparent loop (depth=2)', () => {
       const TYP = 'u32';
       const mod = new Module('breakGrandparent')
         .mem('state', array(TYP, {}, 2))
@@ -5307,7 +7460,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(m.segments.state), [2, 1]);
       });
     });
-    should('inner block continues outer loop (depth=1)', () => {
+    it('inner block continues outer loop (depth=1)', () => {
       const TYP = 'u32';
       const mod = new Module('continueOuterLoop')
         .mem('state', array(TYP, {}, 2))
@@ -5349,7 +7502,7 @@ describe('Codegen', () => {
         deepStrictEqual(c.decode(m.segments.state), [32, 5]);
       });
     });
-    should('loop types', () => {
+    it('loop types', () => {
       for (const type of ['u32', 'i32', 'u64', 'i64']) {
         const mod = new Module('continueOuterLoop')
           .mem('state', array(type, {}, 2))
@@ -5658,7 +7811,7 @@ describe('Codegen', () => {
       }
     });
     describe('loops high-level', () => {
-      should('for basic', () => {
+      it('for basic', () => {
         const mod = new Module('nestedFor')
           .fn('tmp', ['i32', 'i32'], 'void', (f, N, M) => {
             const T = f.types.i32;
@@ -5698,7 +7851,7 @@ describe('Codegen', () => {
           }
         });
       });
-      should('for nested', () => {
+      it('for nested', () => {
         const mod = new Module('nestedFor').fn(
           'tmp',
           ['i32', 'i32', 'i32'],
@@ -5749,7 +7902,7 @@ describe('Codegen', () => {
           }
         });
       });
-      should('for', () => {
+      it('for', () => {
         function jsNestedForMirror(
           N,
           M,
@@ -5997,7 +8150,7 @@ describe('Codegen', () => {
           // at i=2: j=0 (continue), j=1 -> break Outer before work -> stop
         ]);
       });
-      should('doWhile', () => {
+      it('doWhile', () => {
         const mod = new Module('nestedFor').fn('tmp2', ['i32', 'i32'], 'void', (f, N, M) => {
           const T = f.types.i32;
           return f.doN1([T.const(1)], N, (i, x) => [T.mul(x, M)]);
@@ -6028,7 +8181,7 @@ describe('Codegen', () => {
       });
     });
     describe('if/else', () => {
-      should('basic', () => {
+      it('basic', () => {
         function jsIfOnly(x, y) {
           // if (x > 0) y = y * 2;
           return x > 0 ? y * 2 : y;
@@ -6120,13 +8273,13 @@ describe('Codegen', () => {
 });
 
 describe('Review regressions', () => {
-  should('batchFn lanes are positive', () => {
+  it('batchFn lanes are positive', () => {
     const mod = new Module('batch_lanes');
     throws(() => mod.batchFn('zero', { lanes: 0 }, [], () => {}), /wrong lanes/);
     throws(() => mod.batchFn('negative', { lanes: -1 }, [], () => {}), /wrong lanes/);
   });
 
-  should('ModuleGraph output edges distinguish sibling path prefixes', () => {
+  it('ModuleGraph output edges distinguish sibling path prefixes', () => {
     const mg = new ModuleGraph('prefix_edge', {}, new Module('prefix_edge'), {});
     mg.subgraph(
       'function',
@@ -6140,7 +8293,7 @@ describe('Review regressions', () => {
           { args: [], outputs: [], opts: {}, shape: undefined },
           () => {}
         );
-        for (let i = 0; i < 8; i++) mg.op('u32', 'const', [], { value: i });
+        for (let i = 1; i <= 8; i++) mg.op('u32', 'const', [], { value: i });
         const sibling = mg.op('u32', 'add', [first, first]);
         const block = mg.ops.get(blockIdx) as any;
         block.outputs = [sibling.idx];
@@ -6152,7 +8305,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('PosExpr eval includes numeric base products', () => {
+  it('PosExpr eval includes numeric base products', () => {
     deepStrictEqual(PosExpr.eval({ base: 5, baseMul: [6], syms: [], coeffs: [] }, []), 11);
     throws(
       () => PosExpr.eval({ base: 0, baseMul: [[new FnOp('0')]], syms: [], coeffs: [] }, []),
@@ -6160,20 +8313,20 @@ describe('Review regressions', () => {
     );
   });
 
-  should('array dimensions are positive safe integers', () => {
+  it('array dimensions are positive safe integers', () => {
     throws(() => array('u32', {}, 2, 0), /wrong array size/);
     throws(() => array('u32', {}, 2, 1.5), /wrong array size/);
   });
 
-  should('array dimensions reject negative sizes', () => {
+  it('array dimensions reject negative sizes', () => {
     throws(() => array('u32', {}, 2, -1), /wrong array size/);
   });
 
-  should('array dimensions reject unsafe total size', () => {
+  it('array dimensions reject unsafe total size', () => {
     throws(() => array('u8', {}, Number.MAX_SAFE_INTEGER, 2), /wrong array size/);
   });
 
-  should('symbolic reshape casts keep dynamic dimensions', () => {
+  it('symbolic reshape casts keep dynamic dimensions', () => {
     const mod = new Module('symbolic_reshape_cast');
     mod.mem('buffer', array('u32', {}, 64, 4));
     mod.fn('run', ['u32', 'u32'], 'void', (f, p, max) => {
@@ -6183,7 +8336,7 @@ describe('Review regressions', () => {
     toMod(mod);
   });
 
-  should('runtime reshape keeps dynamic zero-valued dimensions symbolic', () => {
+  it('runtime reshape keeps dynamic zero-valued dimensions symbolic', () => {
     const mod = new Module('runtime_dynamic_reshape')
       .mem('buffer', array('u32', {}, 64, 4))
       .fn('run', ['u32', 'u32'], 'u32', (f, p, max) => {
@@ -6195,7 +8348,7 @@ describe('Review regressions', () => {
     deepStrictEqual(toRuntime(() => typeMod, mod)().run(0, 16), 7);
   });
 
-  should('reshape dimensions are positive safe integers', () => {
+  it('reshape dimensions are positive safe integers', () => {
     const mod = new Module('negative_reshape');
     mod.mem('buf', array('u8', {}, 4));
     mod.fn('bad', [], 'void', (f) => {
@@ -6204,7 +8357,7 @@ describe('Review regressions', () => {
     throws(() => toMod(mod, { optimize: false }), /wrong reshape dimension/);
   });
 
-  should('reshape symbolic dimensions are integer expressions', () => {
+  it('reshape symbolic dimensions are integer expressions', () => {
     const mod = new Module('float_reshape');
     mod.mem('buf', array('u8', {}, 4));
     mod.fn('bad', ['f32'], 'void', (f, x) => {
@@ -6213,7 +8366,7 @@ describe('Review regressions', () => {
     throws(() => toMod(mod, { optimize: false }), /wrong reshape dimension/);
   });
 
-  should('reshape dimensions reject non-expression values', () => {
+  it('reshape dimensions reject non-expression values', () => {
     const mod = new Module('string_reshape');
     mod.mem('buf', array('u8', {}, 4));
     mod.fn('bad', [], 'void', (f) => {
@@ -6222,7 +8375,7 @@ describe('Review regressions', () => {
     throws(() => toMod(mod, { optimize: false }), /wrong reshape dimension/);
   });
 
-  should('statically unaligned scalar atomics are rejected', () => {
+  it('statically unaligned scalar atomics are rejected', () => {
     const mod = new Module('atomic_align');
     mod.mem('mem', struct({ pad: scalar('u8'), x: scalar('u32', { align: 1 }) }));
     mod.fn('test', [], 'void', (f) => {
@@ -6232,7 +8385,7 @@ describe('Review regressions', () => {
     throws(() => toMod(mod, { useThreads: true }), /unaligned atomic/);
   });
 
-  should('JS atomics reject unaligned effective addresses', () => {
+  it('JS atomics reject unaligned effective addresses', () => {
     const run = (instructions: any[], outputs: string[] = ['i32']) => {
       const mod = {
         memory: { size: 1024, maximum: 1024, shared: true, export: true },
@@ -6281,7 +8434,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('JS integer memory fast paths handle unaligned effective addresses', () => {
+  it('JS integer memory fast paths handle unaligned effective addresses', () => {
     const fn = (name: string, instructions: any[]) => ({
       name,
       export: true,
@@ -6382,7 +8535,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('JS f32.sqrt rounds results to binary32', () => {
+  it('JS f32.sqrt rounds results to binary32', () => {
     const mod = {
       functions: [
         {
@@ -6405,7 +8558,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('JS fallback i32.load keeps signed i32 shape', () => {
+  it('JS fallback i32.load keeps signed i32 shape', () => {
     const mod = {
       memory: { size: 65536, export: true },
       functions: [
@@ -6436,7 +8589,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('JS memory addresses and offsets use unsigned wasm32 arithmetic', () => {
+  it('JS memory addresses and offsets use unsigned wasm32 arithmetic', () => {
     const fn = (name: string, instructions: any[]) => ({
       name,
       export: true,
@@ -6470,11 +8623,20 @@ describe('Review regressions', () => {
     const memory = new WebAssembly.Memory({ initial: 32769 });
     new Uint8Array(memory.buffer)[0x80000000] = 77;
     const imports = { env: { _memory: memory } };
+    const generatedCode = createJS(mod as any);
+    deepStrictEqual(
+      generatedCode.split('\n').filter((line) => line.includes('return memory[')),
+      [
+        '    return memory[2147483648];',
+        '    return memory[2147483648];',
+        '    return memory[(((2147483647 + 1) | 0) >>> 0)];',
+      ]
+    );
     const native = exec(
       wrapModule(mod as any, wrapWASM(mod as any, wasm.createWasm(mod as any)), {}),
       imports
     );
-    const generated = exec(wrapModule(mod as any, createJS(mod as any), {}), imports);
+    const generated = exec(wrapModule(mod as any, generatedCode, {}), imports);
     deepStrictEqual(
       {
         native: [native.dynamicAddress(), native.staticOffset(), native.computedAddress()],
@@ -6488,7 +8650,216 @@ describe('Review regressions', () => {
     );
   });
 
-  should('JS bulk memory ops use unsigned wasm32 addresses', () => {
+  const rawFn = (name: string, inputs: string[], output: string, ops: any[]) => ({
+    name,
+    export: true,
+    inputs,
+    outputs: [output],
+    locals: [],
+    instructions: [
+      ...inputs.map((_, i) => ({ TAG: 'local.get', data: BigInt(i) })),
+      ...ops,
+      { TAG: 'end' },
+    ],
+  });
+
+  it('JS typed array indexes omit redundant wrapped byte operands', () => {
+    const mod = {
+      memory: { size: 65536 },
+      functions: [
+        rawFn('dynamic', ['i32'], 'i32', [
+          { TAG: 'i32.load', data: { align: 2, offset: 0, trustedAlign: true } },
+        ]),
+        rawFn('computed', ['i32'], 'i32', [
+          { TAG: 'i32.const', data: 1n },
+          { TAG: 'i32.add' },
+          { TAG: 'i32.load', data: { align: 2, offset: 0, trustedAlign: true } },
+        ]),
+        rawFn('offset', ['i32'], 'i32', [
+          { TAG: 'i32.load', data: { align: 2, offset: 4, trustedAlign: true } },
+        ]),
+      ],
+    };
+    deepStrictEqual(
+      createJS(mod as any)
+        .split('\n')
+        .filter((line) => line.includes('return memory_i32')),
+      [
+        '    return memory_i32[(v0 >>> 0) >>> 2];',
+        '    return memory_i32[(((1 + v0) | 0) >>> 0) >>> 2];',
+        '    return memory_i32[((v0 >>> 0) + 4) >>> 2];',
+      ]
+    );
+  });
+
+  it('JS conditions use comparison truthiness without numeric boolean coercion', () => {
+    const mod = new Module('condSource');
+    mod.fn('branch', ['u32', 'u32'], 'u32', (f, a, b) => {
+      const { u32 } = f.types;
+      return f.block([u32.const(7)], (v) => {
+        f.brIf(0, u32.lt(a, b), u32.const(9));
+        return [v];
+      });
+    });
+    mod.fn('pick', ['u32', 'u32'], 'u32', (f, a, b) => {
+      const { u32 } = f.types;
+      return [u32.select(u32.lt(a, b), u32.const(1), u32.const(2))];
+    });
+    const generated = toJs(mod, { optimize: false, noRuntime: true } as any);
+    deepStrictEqual(
+      // Function declarations also contain v0/v1, so match the emitted comparison coercions.
+      generated.raw
+        .split('\n')
+        .filter((line) => line.includes('v0') && line.includes('v1') && line.includes('>>> 0')),
+      ['if ((v0 >>> 0) < (v1 >>> 0)) {', '    return (((v0 >>> 0) < (v1 >>> 0)) ? 1 : 2);']
+    );
+    const out = exec(generated);
+    deepStrictEqual(
+      [out.branch(1, 2), out.branch(2, 1), out.pick(1, 2), out.pick(2, 1)],
+      [9, 7, 1, 2]
+    );
+  });
+
+  it('JS integer comparisons omit numeric constant coercions', () => {
+    const mod = new Module('cmpConstSource');
+    mod.fn('signed', ['i32'], 'u32', (f, a) => {
+      const { i32 } = f.types;
+      return [i32.eq(a, i32.const(16))];
+    });
+    mod.fn('unsigned', ['u32'], 'u32', (f, a) => {
+      const { u32 } = f.types;
+      return [u32.lt(a, u32.const(16))];
+    });
+    const generated = toJs(mod, { optimize: false, noRuntime: true } as any);
+    deepStrictEqual(
+      generated.raw.split('\n').filter((line) => line.includes('return (((')),
+      ['    return (((v0 | 0) === 16) | 0);', '    return (((v0 >>> 0) < 16) | 0);']
+    );
+    const out = exec(generated);
+    deepStrictEqual(
+      [out.signed(16), out.signed(15), out.unsigned(15), out.unsigned(16)],
+      [1, 0, 1, 0]
+    );
+  });
+
+  it('JS bitwise ops use comparison truthiness without numeric boolean coercion', () => {
+    const mod = new Module('bitwiseCmpSource');
+    mod.fn('and', ['i32', 'i32'], 'i32', (f, a, b) => {
+      const { i32 } = f.types;
+      return [i32.and(i32.eq(a, i32.const(0)), i32.eq(b, i32.const(0)))];
+    });
+    mod.fn('or', ['i32', 'i32'], 'i32', (f, a, b) => {
+      const { i32 } = f.types;
+      return [i32.or(i32.eq(a, i32.const(0)), i32.eq(b, i32.const(0)))];
+    });
+    mod.fn('xor', ['i32', 'i32'], 'i32', (f, a, b) => {
+      const { i32 } = f.types;
+      return [i32.xor(i32.eq(a, i32.const(0)), i32.eq(b, i32.const(0)))];
+    });
+    mod.fn('not', ['i32'], 'i32', (f, a) => {
+      const { i32 } = f.types;
+      return [i32.not(i32.eq(a, i32.const(0)))];
+    });
+    mod.fn('andnot', ['i32', 'i32'], 'i32', (f, a, b) => {
+      const { i32 } = f.types;
+      return [i32.andnot(i32.eq(a, i32.const(0)), i32.eq(b, i32.const(0)))];
+    });
+    const generated = toJs(mod, { optimize: false, noRuntime: true } as any);
+    deepStrictEqual(
+      generated.raw.split('\n').filter((line) => line.startsWith('    return ')),
+      [
+        '    return (((v1 | 0) === 0) & ((v0 | 0) === 0));',
+        '    return (((v0 | 0) === 0) & ~((v1 | 0) === 0));',
+        '    return (~((v0 | 0) === 0));',
+        '    return (((v1 | 0) === 0) | ((v0 | 0) === 0));',
+        '    return (((v1 | 0) === 0) ^ ((v0 | 0) === 0));',
+      ]
+    );
+    const out = exec(generated);
+    deepStrictEqual(
+      [out.and(0, 0), out.and(0, 1), out.or(0, 1), out.xor(0, 1), out.not(0), out.andnot(0, 1)],
+      [1, 0, 1, 1, -2, 1]
+    );
+  });
+
+  it('JS conversion coercions omit simple local operand parentheses', () => {
+    const convert = (name: string, output: string, tag: string, add = false) =>
+      rawFn(name, ['i32'], output, [
+        ...(add ? [{ TAG: 'i32.const', data: 1n }, { TAG: 'i32.add' }] : []),
+        { TAG: tag },
+      ]);
+    const mod = {
+      memory: { size: 0 },
+      functions: [
+        convert('f32s', 'f32', 'f32.convert_i32_s'),
+        // The raw JS wrapper maps numeric params as i32; unsigned tags still exercise >>> 0.
+        convert('f32u', 'f32', 'f32.convert_i32_u'),
+        convert('f64s', 'f64', 'f64.convert_i32_s'),
+        convert('f64u', 'f64', 'f64.convert_i32_u'),
+        convert('f64AddS', 'f64', 'f64.convert_i32_s', true),
+        convert('f64AddU', 'f64', 'f64.convert_i32_u', true),
+      ],
+    };
+    const generatedCode = createJS(mod as any);
+    deepStrictEqual(
+      generatedCode.split('\n').filter((line) => line.startsWith('    return ')),
+      [
+        '    return Math.fround(v0 | 0);',
+        '    return Math.fround(v0 >>> 0);',
+        '    return (v0 | 0);',
+        '    return (v0 >>> 0);',
+        '    return (((1 + v0) | 0) | 0);',
+        '    return (((1 + v0) | 0) >>> 0);',
+      ]
+    );
+    const generated = exec(wrapModule(mod as any, generatedCode, {}));
+    deepStrictEqual(
+      [
+        generated.f32s(-1),
+        generated.f32u(-1),
+        generated.f64s(-1),
+        generated.f64u(-1),
+        generated.f64AddS(-2),
+        generated.f64AddU(-2),
+      ],
+      [-1, 4294967296, -1, 4294967295, -1, 4294967295]
+    );
+  });
+
+  it('JS integer div/rem omit redundant operand wrappers', () => {
+    const fn = (name: string, tag: string) => rawFn(name, ['i32', 'i32'], 'i32', [{ TAG: tag }]);
+    const mod = {
+      memory: { size: 0 },
+      functions: [
+        fn('div_s', 'i32.div_s'),
+        fn('div_u', 'i32.div_u'),
+        fn('rem_s', 'i32.rem_s'),
+        fn('rem_u', 'i32.rem_u'),
+      ],
+    };
+    const generatedCode = createJS(mod as any);
+    deepStrictEqual(
+      generatedCode.split('\n').filter((line) => line.startsWith('    return ')),
+      [
+        '    return (((v0 | 0) / (v1 | 0)) | 0);',
+        '    return (((v0 >>> 0) / (v1 >>> 0)) >>> 0);',
+        '    return (((v0 | 0) % (v1 | 0)) | 0);',
+        '    return (((v0 >>> 0) % (v1 >>> 0)) >>> 0);',
+      ]
+    );
+    const generated = exec(wrapModule(mod as any, generatedCode, {}));
+    deepStrictEqual(
+      [
+        generated.div_s(-7, 3),
+        generated.div_u(-7, 3),
+        generated.rem_s(-7, 3),
+        generated.rem_u(-7, 3),
+      ],
+      [-2, 1431655763, -1, 0]
+    );
+  });
+
+  it('JS bulk memory ops use unsigned wasm32 addresses', () => {
     const fn = (name: string, instructions: any[]) => ({
       name,
       export: true,
@@ -6536,7 +8907,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('checkFn sees leading call memory barriers', () => {
+  it('checkFn sees leading call memory barriers', () => {
     const mod = new Module('checkfn_call_barrier')
       .mem('mem', array('u32', {}, 1))
       .importFn('touch', [], 'void')
@@ -6549,7 +8920,7 @@ describe('Review regressions', () => {
     throws(() => toMod(mod, { optimize: false }), /strong link|missing link/);
   });
 
-  should('custom import modules are honored by JS and Wasm outputs', () => {
+  it('custom import modules are honored by JS and Wasm outputs', () => {
     const mod = new Module('custom_import')
       .importFn('inc', ['u32'], 'u32', undefined, 'custom')
       .fn('run', ['u32'], 'u32', (f, x) => f.functions.inc.call(x));
@@ -6558,7 +8929,7 @@ describe('Review regressions', () => {
     deepStrictEqual(exec(toWasm(mod), imports).run(41), 42);
   });
 
-  should('embedded custom imports merge with provided custom imports', () => {
+  it('embedded custom imports merge with provided custom imports', () => {
     const mod = new Module('custom_import_mixed')
       .importFn('inc', ['u32'], 'u32', (x) => x + 1, 'custom')
       .importFn('dbl', ['u32'], 'u32', undefined, 'custom')
@@ -6571,30 +8942,30 @@ describe('Review regressions', () => {
     deepStrictEqual(exec(toWasm(mod), imports).run(10), 31);
   });
 
-  should('f64 constants preserve double precision', () => {
+  it('f64 constants preserve double precision', () => {
     const value = Math.PI;
     const mod = new Module('f64_precision').fn('run', [], 'f64', (f) => f.types.f64.const(value));
     deepStrictEqual(exec(toWasm(mod)).run(), value);
   });
 
-  should('jsStateArray preserves signed i32 returns', () => {
+  it('jsStateArray preserves signed i32 returns', () => {
     const mod = new Module('state_array_i32').fn('id', ['i32'], 'i32', (_f, x) => x);
     deepStrictEqual(exec(toJs(mod, { jsStateArray: true })).id(-1), -1);
   });
 
-  should('jsStateArray preserves f32 and f64 state', () => {
+  it('jsStateArray preserves f32 and f64 state', () => {
     const f32 = new Module('state_array_f32').fn('id', ['f32'], 'f32', (_f, x) => x);
     const f64 = new Module('state_array_f64').fn('id', ['f64'], 'f64', (_f, x) => x);
     deepStrictEqual(exec(toJs(f32, { jsStateArray: true })).id(1.1), exec(toWasm(f32)).id(1.1));
     deepStrictEqual(exec(toJs(f64, { jsStateArray: true })).id(1.5), exec(toWasm(f64)).id(1.5));
   });
 
-  should('jsStateArray output is deterministic across createJS calls', () => {
+  it('jsStateArray output is deterministic across createJS calls', () => {
     const mod = new Module('state_array_deterministic').fn('id', ['i32'], 'i32', (_f, x) => x);
     deepStrictEqual(toJs(mod, { jsStateArray: true }), toJs(mod, { jsStateArray: true }));
   });
 
-  should('runtime SIMD shuffle matches generated JS', () => {
+  it('runtime SIMD shuffle matches generated JS', () => {
     const mod = new Module('runtime_shuffle').fn('lanes', [], ['u32', 'u32', 'u32', 'u32'], (f) => {
       const { u32x4 } = f.types;
       const src = u32x4.laneOffsets();
@@ -6606,7 +8977,7 @@ describe('Review regressions', () => {
     deepStrictEqual(toRuntime(() => typeMod, mod)().lanes(), expected);
   });
 
-  should('runtime doN labeled break strips internal counter like generated JS', () => {
+  it('runtime doN labeled break strips internal counter like generated JS', () => {
     const mod = new Module('runtime_doN_label_break').fn('run', [], ['u32', 'u32'], (f) => {
       const { u32 } = f.types;
       const [sum, count] = f.doN(
@@ -6627,7 +8998,7 @@ describe('Review regressions', () => {
     deepStrictEqual(toRuntime(() => typeMod, mod)().run(), expected);
   });
 
-  should('runtime ifElse treats void branch as empty state', () => {
+  it('runtime ifElse treats void branch as empty state', () => {
     const mod = new Module('runtime_ifElse_void_state').fn('run', [], 'u32', (f) => {
       const { u32 } = f.types;
       const out = f.ifElse(u32.const(1), [], () => {});
@@ -6638,7 +9009,7 @@ describe('Review regressions', () => {
     deepStrictEqual(toRuntime(() => typeMod, mod)().run(), expected);
   });
 
-  should('runtime memOps executes scalar atomic store/load', () => {
+  it('runtime memOps executes scalar atomic store/load', () => {
     const mod = new Module('runtime_memops_atomics')
       .mem('state', struct({ value: 'u32' }))
       .fn('run', [], 'u32', (f) => {
@@ -6651,7 +9022,7 @@ describe('Review regressions', () => {
     deepStrictEqual(toRuntime(() => typeMod, mod, { useThreads: true } as any)().run(), expected);
   });
 
-  should('runtime does not export imported helper functions', () => {
+  it('runtime does not export imported helper functions', () => {
     const mod = new Module('runtime_import_export_shape')
       .importFn('inc', ['u32'], 'u32', (x: number) => x + 1)
       .fn('run', ['u32'], 'u32', (f, x) => {
@@ -6664,7 +9035,7 @@ describe('Review regressions', () => {
     deepStrictEqual(Object.keys(runtime).sort(), ['memory', 'run', 'segments']);
   });
 
-  should('runtime SIMD shifts pass scalar shift arguments', () => {
+  it('runtime SIMD shifts pass scalar shift arguments', () => {
     const coder = TypeCoders.u32x4;
     const input = coder.encode([1, 2, 0x8000_0000, 0xffff_ffff]);
     const mod = new Module('runtime_simd_shifts').mem('state', struct({ A: 'u32x4', D: 'u32x4' }));
@@ -6692,7 +9063,7 @@ describe('Review regressions', () => {
     }
   });
 
-  should('SIMD lane immediates reject out-of-range lanes', () => {
+  it('SIMD lane immediates reject out-of-range lanes', () => {
     const rawShuffle = (lane: number) => ({
       functions: [
         {
@@ -6785,7 +9156,7 @@ describe('Review regressions', () => {
     throws(() => runtime.replaceLane([0, 1, 2, 3], 4, 9), /lane|range|invalid/i);
   });
 
-  should('optimizer preserves NaN for floating multiply by zero', () => {
+  it('optimizer preserves NaN for floating multiply by zero', () => {
     const mod = new Module('float_mul_zero')
       .fn('f32', ['f32'], 'f32', (f, x) => f.types.f32.mul(x, f.types.f32.const(0)))
       .fn('f64', ['f64'], 'f64', (f, x) => f.types.f64.mul(x, f.types.f64.const(0)))
@@ -6821,7 +9192,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('lowerPatternJS validates and reads scalar pattern bytes across args', () => {
+  it('lowerPatternJS validates and reads scalar pattern bytes across args', () => {
     const invalid = new Module('lower_pattern_js_oob').fn('run', ['u32'], 'u32', (f, x) => {
       const out = (f as any).rawFn.op('u32', 'pattern', [x], { pattern: [0, 1, 2, 4] });
       return [out];
@@ -6845,7 +9216,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('lowerSIMD preserves partial bitselect masks', () => {
+  it('lowerSIMD preserves partial bitselect masks', () => {
     const mod = new Module('simd_bitselect_mask').fn('lane0', [], 'i32', (f) => {
       const { i32x4 } = f.types;
       const a = i32x4.const(-1_431_655_766);
@@ -6860,7 +9231,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('lowerSIMD supports i32x4 to i64x2 extension', () => {
+  it('lowerSIMD supports i32x4 to i64x2 extension', () => {
     const mod = new Module('simd_i32x4_extend')
       .fn('signed', [], ['u32', 'u32', 'u32', 'u32'], (f) => {
         const { i32, i32x4, i64, i64x2 } = f.types;
@@ -6897,7 +9268,7 @@ describe('Review regressions', () => {
     deepStrictEqual({ signed: lowered.signed(), unsigned: lowered.unsigned() }, expected);
   });
 
-  should('lowerSIMD supports i32x4 to i64x2 extmul', () => {
+  it('lowerSIMD supports i32x4 to i64x2 extmul', () => {
     const mod = new Module('simd_i32x4_extmul')
       .fn('lowUnsigned', [], ['u32', 'u32'], (f) => {
         const { u32, u32x4, u64, u64x2 } = f.types;
@@ -6926,7 +9297,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('lowerSmallInt normalizes imported small-int call results', () => {
+  it('lowerSmallInt normalizes imported small-int call results', () => {
     const mod = new Module('small_import_result')
       .importFn('byte', [], 'u8', () => 0x1ff)
       .fn('local', [], 'u8', (f) => [f.types.u8.fromN('u32', f.types.u32.const(0x1ff))])
@@ -6936,7 +9307,7 @@ describe('Review regressions', () => {
     deepStrictEqual(out.run(), 0xff);
   });
 
-  should('lowerU64Arg handles imported u64 call arguments', () => {
+  it('lowerU64Arg handles imported u64 call arguments', () => {
     const mod = new Module('lower_u64_arg_import')
       .importFn('sink', ['u64'], 'void')
       .fn('run', ['u64'], 'void', (f, x) => {
@@ -6952,7 +9323,7 @@ describe('Review regressions', () => {
     }
   });
 
-  should('lowerU64Arg preserves mixed outputs after wide outputs', () => {
+  it('lowerU64Arg preserves mixed outputs after wide outputs', () => {
     const mod = new Module('lower_u64_arg_mixed_outputs')
       .importFn('impPair', [], ['u64', 'u32'])
       .fn('pair', [], ['u64', 'u32'], (f) => {
@@ -6980,7 +9351,7 @@ describe('Review regressions', () => {
     }
   });
 
-  should('lowerVirtualSIMDMask loads only active lanes', () => {
+  it('lowerVirtualSIMDMask loads only active lanes', () => {
     const mod = new Module('virtual_mask_load_width')
       .mem('buf', array('u32', {}, 16_384))
       .fn('scalar', [], ['u32', 'u32'], (f) => {
@@ -7005,7 +9376,7 @@ describe('Review regressions', () => {
     }
   });
 
-  should('lowerVirtualSIMDPairs lowers lane shuffles across native parts', () => {
+  it('lowerVirtualSIMDPairs lowers lane shuffles across native parts', () => {
     const expect = (lanes: number, rhsOffset: number, pattern: number[]) =>
       pattern.map((lane) => (lane < lanes ? lane : rhsOffset + lane - lanes));
     const u32x8Pat = [7, 0, 8, 15, 3, 12, 4, 11];
@@ -7038,7 +9409,7 @@ describe('Review regressions', () => {
     }
   });
 
-  should('JS output rejects memory.grow because memory views are fixed-size', () => {
+  it('JS output rejects memory.grow because memory views are fixed-size', () => {
     throws(
       () =>
         createJS(
@@ -7066,7 +9437,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('JS memory.size returns wasm page count', () => {
+  it('JS memory.size returns wasm page count', () => {
     const mod = {
       memory: { size: 65537, maximum: 131072, export: true },
       functions: [
@@ -7090,7 +9461,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('function name memory is reserved for exported module memory', () => {
+  it('function name memory is reserved for exported module memory', () => {
     throws(() => new Module('reserved').fn('memory', [], 'void', () => {}), /reserved.*memory/);
     throws(() => new Module('reserved').importFn('memory', [], 'void'), /reserved.*memory/);
     throws(
@@ -7099,7 +9470,7 @@ describe('Review regressions', () => {
     );
   });
 
-  should('function name segments is reserved for wrapper segment views', () => {
+  it('function name segments is reserved for wrapper segment views', () => {
     throws(() => new Module('reserved').fn('segments', [], 'void', () => {}), /reserved.*segments/);
     throws(() => new Module('reserved').importFn('segments', [], 'void'), /reserved.*segments/);
     throws(
@@ -7109,4 +9480,4 @@ describe('Review regressions', () => {
   });
 });
 
-should.runWhen(import.meta.url);
+it.runWhen(import.meta.url);

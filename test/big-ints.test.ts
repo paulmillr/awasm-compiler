@@ -1,14 +1,14 @@
-import { describe, should } from '@paulmillr/jsbt/test.js';
+import { describe, it } from '@paulmillr/jsbt/test.js';
 import * as P from 'micro-packed';
 import { deepStrictEqual } from 'node:assert';
 import { Module, array } from '../src/module.ts';
 import { toRuntime } from '../src/runtime.ts';
-import { runtimeTypeMod, testBothOpts } from './utils.ts';
+import { getRuntimeTypeMod, testBothOpts } from './utils.ts';
 
 describe('BigInt', () => {
   const BIG_OPTS = { noRuntime: true, lowerU64: true };
   const BIG_SIMD_OPTS = { noRuntime: true, lowerU64: true, optimize: false };
-  should('u128 conversions', () => {
+  it('u128 conversions', () => {
     const m = new Module('bigInt128');
     m.fn(
       'u128_from_u32_parts',
@@ -45,7 +45,7 @@ describe('BigInt', () => {
     });
   });
 
-  should('i128 sign extension', () => {
+  it('i128 sign extension', () => {
     const m = new Module('bigInt128Signed');
     m.fn('i128_from_i32', ['i32'], ['i32', 'i32', 'i32', 'i32'], (f, a) => {
       const v = f.types.i128.fromN('i32', a);
@@ -69,7 +69,7 @@ describe('BigInt', () => {
     });
   });
 
-  should('u256 conversions', () => {
+  it('u256 conversions', () => {
     const m = new Module('bigInt256');
     m.fn(
       'u256_from_u32_parts',
@@ -103,7 +103,7 @@ describe('BigInt', () => {
     });
   });
 
-  should('u128 ops', () => {
+  it('u128 ops', () => {
     const m = new Module('bigInt128Ops');
     m.mem('out128', array('u128', {}, 1));
     m.mem('out128r', array('u128', {}, 1));
@@ -201,7 +201,7 @@ describe('BigInt', () => {
     });
   });
 
-  should('u128 batchFn lanes', () => {
+  it('u128 batchFn lanes', () => {
     const m = new Module('bigIntBatch');
     m.mem('data', array('u128', {}, 8));
     m.batchFn('sum', { lanes: 4 }, ['u32', 'u32'], (f, lanes, pos, _perBatch, a, b) => {
@@ -223,21 +223,21 @@ describe('BigInt', () => {
       deepStrictEqual(vals.slice(4), [0n, 0n, 0n, 0n]);
     });
   });
-  should('runtime batchFn scalar lanes still resolve scalar getType', () => {
+  it('runtime batchFn scalar lanes still resolve scalar getType', () => {
     const m = new Module('bigIntBatchRuntimeLanes');
     m.mem('data', array('u64', {}, 8));
     m.batchFn('sum', { lanes: 4 }, ['u32', 'u32'], (f, lanes, pos, _perBatch, a, b) => {
       const T = f.getType('u64', lanes);
       f.memory.data[pos].set(T.add(T.fromN('u32', a), T.fromN('u32', b)));
     });
-    const mod = toRuntime(() => runtimeTypeMod, m)();
+    const mod = toRuntime(getRuntimeTypeMod, m)();
     mod.sum(0, 4, 0, 5, 7);
     const vals = P.array(8, P.U64LE).decode(mod.segments.data);
     deepStrictEqual(vals.slice(0, 4), [12n, 12n, 12n, 12n]);
     deepStrictEqual(vals.slice(4), [0n, 0n, 0n, 0n]);
   });
 
-  should('u256 ops', () => {
+  it('u256 ops', () => {
     const m = new Module('bigInt256Ops');
     m.mem('out256', array('u256', {}, 1));
     const u256Mask = (1n << 256n) - 1n;
@@ -272,6 +272,135 @@ describe('BigInt', () => {
       deepStrictEqual(read256(), shiftExpected);
     });
   });
+  it('literal scalar ops preserve every BigInt type', () => {
+    const defs = [
+      { type: 'i128', bits: 128, coder: P.I128LE, signed: true },
+      { type: 'u128', bits: 128, coder: P.U128LE, signed: false },
+      { type: 'i256', bits: 256, coder: P.I256LE, signed: true },
+      { type: 'u256', bits: 256, coder: P.U256LE, signed: false },
+    ] as const;
+    const expected = (bits: number, signed: boolean, a: bigint, b: bigint) => {
+      const cast = signed ? BigInt.asIntN : BigInt.asUintN;
+      const val = (n: bigint) => cast(bits, n);
+      const u = (n: bigint) => BigInt.asUintN(bits, n);
+      const width = BigInt(bits);
+      const shift = BigInt(bits + 5) & (width - 1n);
+      const mask = (1n << width) - 1n;
+      const av = val(a);
+      const bv = val(b);
+      return {
+        values: [
+          val(av + bv),
+          val(av * bv),
+          val(av - bv),
+          val(av / bv),
+          val(av % bv),
+          val(u(av) & u(bv)),
+          val(u(av) | u(bv)),
+          val(u(av) ^ u(bv)),
+          val(~u(av)),
+          val(u(av) << shift),
+          val(signed ? av >> shift : u(av) >> shift),
+          val(((u(av) << shift) | (u(av) >> (width - shift))) & mask),
+          val(((u(av) >> shift) | (u(av) << (width - shift))) & mask),
+        ],
+        flags: [
+          +(av === av),
+          +(av !== bv),
+          +(av < bv),
+          +(av > bv),
+          +(av <= bv),
+          +(av >= bv),
+          +(av === 0n),
+          1,
+        ],
+      };
+    };
+    const m = new Module('bigIntLiteralOps');
+    const cases = defs.map(({ type, bits, coder, signed }) => {
+      const width = BigInt(bits);
+      const a = signed ? -(1n << (width - 2n)) + 0x12345n : (1n << width) - 0x12345n;
+      const b = 97n;
+      const { values, flags } = expected(bits, signed, a, b);
+      const name = `out_${type}`;
+      const cmp = `cmp_${type}`;
+      m.mem(name, array(type, {}, values.length));
+      m.mem(cmp, array('u32', {}, flags.length));
+      m.fn(type, [], 'void', (f) => {
+        const T = f.types[type] as any;
+        const A = T.const(a);
+        const B = T.const(b);
+        const Z = T.const(0);
+        const S = T.const(BigInt(bits + 5));
+        const out = [
+          T.add(A, B),
+          T.mul(A, B),
+          T.sub(A, B),
+          T.div(A, B),
+          T.rem(A, B),
+          T.and(A, B),
+          T.or(A, B),
+          T.xor(A, B),
+          T.not(A),
+          T.shl(A, S),
+          T.shr(A, S),
+          T.rotl(A, S),
+          T.rotr(A, S),
+        ];
+        for (let i = 0; i < out.length; i++) (f.memory as any)[name][i].set(out[i]);
+        const masks = [
+          T.eq(A, A),
+          T.ne(A, B),
+          T.lt(A, B),
+          T.gt(A, B),
+          T.le(A, B),
+          T.ge(A, B),
+          T.eqz(A),
+          T.eqz(Z),
+        ];
+        for (let i = 0; i < masks.length; i++) (f.memory as any)[cmp][i].set(masks[i]);
+        return [];
+      });
+      return { type, coder, name, cmp, values, flags };
+    });
+    testBothOpts(m, BIG_OPTS, (mod) => {
+      for (const { type, coder, name, cmp, values, flags } of cases) {
+        mod[type]();
+        deepStrictEqual(P.array(values.length, coder).decode(mod.segments[name]), values);
+        deepStrictEqual(P.array(flags.length, P.U32LE).decode(mod.segments[cmp]), flags);
+      }
+    });
+  });
+  it('dynamic scalar eqz preserves every BigInt type', () => {
+    const defs = [
+      { type: 'i128', bits: 128, coder: P.I128LE, signed: true },
+      { type: 'u128', bits: 128, coder: P.U128LE, signed: false },
+      { type: 'i256', bits: 256, coder: P.I256LE, signed: true },
+      { type: 'u256', bits: 256, coder: P.U256LE, signed: false },
+    ] as const;
+    const m = new Module('bigIntDynamicEqz');
+    for (const { type } of defs) {
+      const input = `in_${type}`;
+      const output = `eqz_${type}`;
+      m.mem(input, array(type, {}, 2));
+      m.mem(output, array('u32', {}, 2));
+      m.fn(type, [], 'void', (f) => {
+        const T = f.types[type] as any;
+        const mem = f.memory as any;
+        mem[output][0].set(T.eqz(mem[input][0].get()));
+        mem[output][1].set(T.eqz(mem[input][1].get()));
+        return [];
+      });
+    }
+    testBothOpts(m, BIG_OPTS, (mod) => {
+      for (const { type, bits, coder, signed } of defs) {
+        const values = [0n, signed ? -1n : (1n << BigInt(bits)) - 1n];
+        mod.segments[`in_${type}`].set(P.array(2, coder).encode(values));
+        mod[type]();
+        deepStrictEqual(P.array(2, P.U32LE).decode(mod.segments[`eqz_${type}`]), [1, 0]);
+      }
+    });
+  });
 });
 
-should.runWhen(import.meta.url);
+it.runWhen(import.meta.url);

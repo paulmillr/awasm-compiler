@@ -1,4 +1,4 @@
-import { describe, should } from '@paulmillr/jsbt/test.js';
+import { describe, it } from '@paulmillr/jsbt/test.js';
 import * as fc from 'fast-check';
 import * as P from 'micro-packed';
 import { deepStrictEqual } from 'node:assert';
@@ -7,7 +7,7 @@ import * as js from '../src/js.ts';
 import { Module, array, struct } from '../src/module.ts';
 import { toRuntime } from '../src/runtime.ts';
 import * as types from '../src/types.ts';
-import { runtimeTypeMod } from './utils.ts';
+import { getRuntimeTypeMod } from './utils.ts';
 const SLOW = false; // takes 10 min
 const STATIC_SHIFTS = SLOW;
 const OPTS = { numRuns: SLOW ? 10_000 : 1_000 };
@@ -15,10 +15,26 @@ const SMALL_OPTS = { lowerSmallInt: true };
 const ONLY_OP = false; // ['neg'];
 const ONLY_TYPE = false; // ['f32', 'f64', 'f32x4', 'f64x4']; //, 'f64', 'f32x4', 'f64x4'];
 
+// Reading back what execution produced: memory holds any bit pattern, and float ops make NaN
+// payloads (f32 0xff810000 -> 0xffc10000) and -NaN (neg(NaN), sqrt(-1), max(x, NaN)). The program
+// coders reject those, and rightly so. Results are compared as values, so read every NaN as NaN.
+const read = (type, bytes) => {
+  const C = types.TypeCoders[type];
+  if (!types.FloatType.has(type)) return C.decode(bytes);
+  const out = bytes.slice();
+  const size = types.TypeCoders[types.ScalarOf(type)].size;
+  const view = new DataView(out.buffer);
+  const [get, set] = size === 4 ? ['getFloat32', 'setFloat32'] : ['getFloat64', 'setFloat64'];
+  for (let pos = 0; pos < out.length; pos += size)
+    if (Number.isNaN(view[get](pos, true))) view[set](pos, NaN, true);
+  return C.decode(out);
+};
+
 describe('Types', () => {
   const typeMods = {};
-  for (const type of types.TypeName) {
-    if (ONLY_TYPE && !ONLY_TYPE.includes(type)) continue;
+
+  const getTypeMods = (type) => {
+    if (typeMods[type]) return typeMods[type];
     const mod = new Module('type_tests_' + type).mem(
       'state',
       struct({
@@ -65,39 +81,39 @@ describe('Types', () => {
     });
     genOps('laneOffsets0', (f) => f.getType(type).laneOffsets());
     genOps('laneOffsets5', (f) => f.getType(type).laneOffsets(5));
-    typeMods[type] = [
+    return (typeMods[type] = [
       js.exec(toWasm(mod, SMALL_OPTS)),
       js.exec(toJs(mod, SMALL_OPTS)),
-      toRuntime(() => runtimeTypeMod, mod, SMALL_OPTS)(),
-    ];
-  }
+      toRuntime(getRuntimeTypeMod, mod, SMALL_OPTS)(),
+    ]);
+  };
 
   for (const type of types.TypeName) {
     if (ONLY_TYPE && !ONLY_TYPE.includes(type)) continue;
     describe(type, () => {
-      const mods = typeMods[type];
       const C = types.TypeCoders[type];
       const Cmask = types.TypeCoders[types.maskType(type)];
+      const dec = (i) => (i ? read(type, i) : i); // ops with fewer args leave rest undefined
       const fcArg = fc.uint8Array({ minLength: C.size, maxLength: C.size });
       const fci32Arg = fc.uint8Array({ minLength: 4, maxLength: 4 });
 
       function check(name, op, a, b, c, d, shift, checkLanes = true) {
         const res2 = [];
         if (op === 'div' || op === 'rem') {
-          const raw = C.decode(b);
+          const raw = dec(b);
           if (raw == 0 || (Array.isArray(raw) && raw.some((i) => i == 0))) return res2; // division by zero
         }
         if (op === 'swapEndianness' && types.FloatType.has(type)) {
-          const raw = C.decode(a);
+          const raw = dec(a);
           if (Number.isNaN(raw) || (Array.isArray(raw) && raw.some((i) => Number.isNaN(i))))
             return res2; // NaN cannonicalized
         }
         if (op === 'copysign' && types.FloatType.has(type)) {
-          const raw = C.decode(b);
+          const raw = dec(b);
           if (Number.isNaN(raw) || (Array.isArray(raw) && raw.some((i) => Number.isNaN(i))))
             return res2; // NaN cannonicalized (negative nan)
         }
-        for (const mod of mods) {
+        for (const mod of getTypeMods(type)) {
           if (a) mod.segments['state.A'].set(a);
           if (b) mod.segments['state.B'].set(b);
           if (c) mod.segments['state.C'].set(c);
@@ -106,12 +122,13 @@ describe('Types', () => {
           try {
             mod[`${type}_${name}`]();
           } catch (e) {
-            console.error('ERRR', type, op, C.decode(b), C.decode(a), e);
+            console.error('ERRR', type, op, dec(b), dec(a), e);
             throw e;
           }
           let res;
-          if (types.opsCompare.has(op)) res = Cmask.decode(mod.segments['state.RETMASK']);
-          else res = C.decode(mod.segments['state.RET']);
+          if (types.opsCompare.has(op))
+            res = read(types.maskType(type), mod.segments['state.RETMASK']);
+          else res = dec(mod.segments['state.RET']);
           res2.push(res);
         }
         let exp;
@@ -121,10 +138,7 @@ describe('Types', () => {
             else deepStrictEqual(r, exp);
           } catch (e) {
             console.error('-----');
-            console.error(
-              'ARGS',
-              [a, b, c, d].map((i) => (i ? C.decode(i) : i))
-            );
+            console.error('ARGS', [a, b, c, d].map(dec));
             console.error('args raw', [a, b, c, d]);
             console.error('RES2', res2, types.opsCompare.has(op), !types.SIMDType.has(type), op);
             console.error(
@@ -140,11 +154,11 @@ describe('Types', () => {
           const laneType = types.ScalarOf(type);
           const lanes = types.lanesOf(type);
           const Clane = types.TypeCoders[laneType];
-          const laneMods = typeMods[laneType];
-          const Alanes = a ? C.decode(a) : undefined;
-          const Blanes = b ? C.decode(b) : undefined;
-          const Clanes = c ? C.decode(c) : undefined;
-          const Dlanes = d ? C.decode(d) : undefined;
+          const laneMods = getTypeMods(laneType);
+          const Alanes = dec(a);
+          const Blanes = dec(b);
+          const Clanes = dec(c);
+          const Dlanes = dec(d);
           for (const mod of laneMods) {
             const res = [];
             for (let i = 0; i < lanes; i++) {
@@ -154,7 +168,7 @@ describe('Types', () => {
               if (d) mod.segments['state.D'].set(Clane.encode(Dlanes[i]));
               if (shift) mod.segments['state.shift'].set(shift);
               mod[`${laneType}_${name}`]();
-              res.push(Clane.decode(mod.segments['state.RET']));
+              res.push(read(laneType, mod.segments['state.RET']));
             }
             deepStrictEqual(res, res2[0], 'perLane');
           }
@@ -164,7 +178,7 @@ describe('Types', () => {
       for (const op of types.opsForType(type)) {
         if (ONLY_OP && !ONLY_OP.includes(op)) continue;
         if (types.opsShifts.has(op)) {
-          should(op, () => {
+          it(op, () => {
             fc.assert(
               fc.property(fc.tuple(fcArg, fci32Arg), ([a, shift]) => {
                 check(op, op, a, undefined, undefined, undefined, shift);
@@ -196,7 +210,7 @@ describe('Types', () => {
           });
         }
         if (types.ops1Arg.has(op)) {
-          should(op, () =>
+          it(op, () =>
             fc.assert(
               fc.property(fc.tuple(fcArg), ([a]) => {
                 check(op, op, a);
@@ -206,7 +220,7 @@ describe('Types', () => {
           );
         }
         if (types.ops2Arg.has(op)) {
-          should(op, () =>
+          it(op, () =>
             fc.assert(
               fc.property(fc.tuple(fcArg, fcArg), ([a, b]) => {
                 check(op, op, a, b);
@@ -216,33 +230,40 @@ describe('Types', () => {
           );
         }
         if (types.opsVariadic.has(op)) {
-          should(`${op}3`, () =>
+          it(`${op}3`, () =>
             fc.assert(
               fc.property(fc.tuple(fcArg, fcArg, fcArg), ([a, b, c]) => {
                 check(`${op}3`, op, a, b, c);
               }),
               OPTS
-            )
-          );
-          should(`${op}4`, () =>
+            ));
+          it(`${op}4`, () => {
+            if (type === 'f32' && op === 'add') {
+              const signalingNaN = Uint8Array.from([0x00, 0x00, 0x81, 0x7f]);
+              const zero = new Uint8Array(4);
+              const canonicalNaN = Uint8Array.from([0x00, 0x00, 0xc0, 0x7f]);
+              deepStrictEqual(C.encode(NaN), canonicalNaN);
+              check(`${op}4`, op, signalingNaN, zero, zero, zero);
+              for (const mod of getTypeMods(type))
+                deepStrictEqual(mod.segments['state.RET'], canonicalNaN);
+            }
             fc.assert(
               fc.property(fc.tuple(fcArg, fcArg, fcArg, fcArg), ([a, b, c, d]) => {
                 check(`${op}4`, op, a, b, c, d);
               }),
               OPTS
-            )
-          );
+            );
+          });
         }
       }
-      should('select', () =>
+      it('select', () =>
         fc.assert(
           fc.property(fc.tuple(fcArg, fcArg, fcArg, fcArg), ([a, b, c, d]) => {
             check('select', 'select', a, b, c, d);
           }),
           OPTS
-        )
-      );
-      should('laneOffsets', () => {
+        ));
+      it('laneOffsets', () => {
         check(
           'laneOffsets0',
           'laneOffsets',
@@ -264,7 +285,7 @@ describe('Types', () => {
           false
         );
       });
-      should('shape', () => {
+      it('shape', () => {
         const shapes = [];
         const mod = new Module('type_tests_' + type)
           .mem('state', array(type, {}, 5))
@@ -293,10 +314,10 @@ describe('Types', () => {
           });
         js.exec(toWasm(mod, SMALL_OPTS));
         js.exec(toJs(mod, SMALL_OPTS));
-        toRuntime(() => runtimeTypeMod, mod, SMALL_OPTS)().tmp();
+        toRuntime(getRuntimeTypeMod, mod, SMALL_OPTS)().tmp();
         for (let i = 1; i < shapes.length; i++) deepStrictEqual(shapes[i], shapes[0]);
       });
     });
   }
 });
-should.runWhen(import.meta.url);
+it.runWhen(import.meta.url);
