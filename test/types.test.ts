@@ -1,5 +1,5 @@
+import * as random from '@paulmillr/jsbt/random.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
-import * as fc from 'fast-check';
 import * as P from 'micro-packed';
 import { deepStrictEqual } from 'node:assert';
 import { toJs, toWasm } from '../src/codegen.ts';
@@ -94,8 +94,8 @@ describe('Types', () => {
       const C = types.TypeCoders[type];
       const Cmask = types.TypeCoders[types.maskType(type)];
       const dec = (i) => (i ? read(type, i) : i); // ops with fewer args leave rest undefined
-      const fcArg = fc.uint8Array({ minLength: C.size, maxLength: C.size });
-      const fci32Arg = fc.uint8Array({ minLength: 4, maxLength: 4 });
+      const arg = random.bytes({ minLength: C.size, maxLength: C.size });
+      const i32Arg = random.bytes({ minLength: 4, maxLength: 4 });
 
       function check(name, op, a, b, c, d, shift, checkLanes = true) {
         const res2 = [];
@@ -179,8 +179,8 @@ describe('Types', () => {
         if (ONLY_OP && !ONLY_OP.includes(op)) continue;
         if (types.opsShifts.has(op)) {
           it(op, () => {
-            fc.assert(
-              fc.property(fc.tuple(fcArg, fci32Arg), ([a, shift]) => {
+            random.assert(
+              random.property(random.tuple(arg, i32Arg), ([a, shift]) => {
                 check(op, op, a, undefined, undefined, undefined, shift);
               }),
               OPTS
@@ -188,8 +188,8 @@ describe('Types', () => {
             if (STATIC_SHIFTS) {
               for (let shift = -128; shift < 128; shift++) {
                 const name = `${op}_${shift < 0 ? 'minus_' : ''}${Math.abs(shift)}`;
-                fc.assert(
-                  fc.property(fc.tuple(fcArg), ([a]) => {
+                random.assert(
+                  random.property(random.tuple(arg), ([a]) => {
                     // Verify that constant and variable are same
                     const res = check(name, op, a);
                     const exp = check(
@@ -211,8 +211,8 @@ describe('Types', () => {
         }
         if (types.ops1Arg.has(op)) {
           it(op, () =>
-            fc.assert(
-              fc.property(fc.tuple(fcArg), ([a]) => {
+            random.assert(
+              random.property(random.tuple(arg), ([a]) => {
                 check(op, op, a);
               }),
               OPTS
@@ -221,8 +221,8 @@ describe('Types', () => {
         }
         if (types.ops2Arg.has(op)) {
           it(op, () =>
-            fc.assert(
-              fc.property(fc.tuple(fcArg, fcArg), ([a, b]) => {
+            random.assert(
+              random.property(random.tuple(arg, arg), ([a, b]) => {
                 check(op, op, a, b);
               }),
               OPTS
@@ -231,8 +231,8 @@ describe('Types', () => {
         }
         if (types.opsVariadic.has(op)) {
           it(`${op}3`, () =>
-            fc.assert(
-              fc.property(fc.tuple(fcArg, fcArg, fcArg), ([a, b, c]) => {
+            random.assert(
+              random.property(random.tuple(arg, arg, arg), ([a, b, c]) => {
                 check(`${op}3`, op, a, b, c);
               }),
               OPTS
@@ -247,8 +247,8 @@ describe('Types', () => {
               for (const mod of getTypeMods(type))
                 deepStrictEqual(mod.segments['state.RET'], canonicalNaN);
             }
-            fc.assert(
-              fc.property(fc.tuple(fcArg, fcArg, fcArg, fcArg), ([a, b, c, d]) => {
+            random.assert(
+              random.property(random.tuple(arg, arg, arg, arg), ([a, b, c, d]) => {
                 check(`${op}4`, op, a, b, c, d);
               }),
               OPTS
@@ -257,8 +257,8 @@ describe('Types', () => {
         }
       }
       it('select', () =>
-        fc.assert(
-          fc.property(fc.tuple(fcArg, fcArg, fcArg, fcArg), ([a, b, c, d]) => {
+        random.assert(
+          random.property(random.tuple(arg, arg, arg, arg), ([a, b, c, d]) => {
             check('select', 'select', a, b, c, d);
           }),
           OPTS
