@@ -186,7 +186,7 @@ type LooseSet<T extends string> = Set<T> & { has(v: string): v is T };
 type ArrVal<T extends readonly unknown[]> = T[number];
 const opsCompareFloatItems = ['isNaN'] as const;
 const opsCompareBaseItems = ['eq', 'ne', 'lt', 'gt', 'le', 'ge', 'eqz'] as const;
-const opsBasicItems = [
+const opsBasicItems: readonly [
   'swapEndianness',
   'add',
   'mul',
@@ -195,10 +195,21 @@ const opsBasicItems = [
   'rem',
   'min',
   'max',
-  ...opsCompareBaseItems,
-] as const;
+  ...typeof opsCompareBaseItems,
+] = /* @__PURE__ */ (() =>
+  [
+    'swapEndianness',
+    'add',
+    'mul',
+    'sub',
+    'div',
+    'rem',
+    'min',
+    'max',
+    ...opsCompareBaseItems,
+  ] as const)();
 const opsShiftsItems = ['shr', 'shl', 'rotr', 'rotl'] as const;
-const opsIntItems = [
+const opsIntItems: readonly [
   'and',
   'or',
   'xor',
@@ -207,19 +218,22 @@ const opsIntItems = [
   'clz',
   'ctz',
   'popcnt',
-  ...opsShiftsItems,
-] as const;
+  ...typeof opsShiftsItems,
+] = /* @__PURE__ */ (() =>
+  ['and', 'or', 'xor', 'andnot', 'not', 'clz', 'ctz', 'popcnt', ...opsShiftsItems] as const)();
 const opsSignedItems = ['abs', 'neg'] as const;
-const opsCompareItems = [...opsCompareBaseItems, ...opsCompareFloatItems] as const;
-const opsFloatItems = [
+const opsCompareItems: readonly [...typeof opsCompareBaseItems, ...typeof opsCompareFloatItems] =
+  /* @__PURE__ */ (() => [...opsCompareBaseItems, ...opsCompareFloatItems] as const)();
+const opsFloatItems: readonly [
   'sqrt',
   'ceil',
   'floor',
   'trunc',
   'nearest',
   'copysign',
-  ...opsCompareFloatItems,
-] as const;
+  ...typeof opsCompareFloatItems,
+] = /* @__PURE__ */ (() =>
+  ['sqrt', 'ceil', 'floor', 'trunc', 'nearest', 'copysign', ...opsCompareFloatItems] as const)();
 const opsAtomicsItems = ['add', 'sub', 'and', 'or', 'xor'] as const;
 const opsVariadicItems = ['add', 'mul', 'and', 'xor', 'or', 'min', 'max'] as const;
 const ops1ArgItems = [
