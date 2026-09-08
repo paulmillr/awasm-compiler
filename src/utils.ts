@@ -241,9 +241,9 @@ const floatLE = (size: 4 | 8): P.CoderType<number> =>
   });
 
 /** Little-endian IEEE-754 coder that accepts every binary32 NaN payload. */
-export const F32LE = /* @__PURE__ */ floatLE(4);
+export const F32LE: P.CoderType<number> = /* @__PURE__ */ floatLE(4);
 /** Little-endian IEEE-754 coder that accepts every binary64 NaN payload. */
-export const F64LE = /* @__PURE__ */ floatLE(8);
+export const F64LE: P.CoderType<number> = /* @__PURE__ */ floatLE(8);
 
 /**
  * Builds a bidirectional micro-packed coder from a string mapping.

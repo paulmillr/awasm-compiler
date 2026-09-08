@@ -13,7 +13,54 @@ type WasmTypeEntry = { TAG: 'function'; data: WasmFunctionType };
 type WasmExport = { name: string; kind: WasmKind; index: bigint };
 type WasmImportType = { TAG: 'function'; data: bigint } | { TAG: 'memory'; data: WasmMemoryLimits };
 type WasmImport = { module: string; name: string; importType: WasmImportType };
-type WasmInstruction = P.UnwrapCoder<typeof instruction>;
+type BasicInstructions = ReturnType<
+  typeof getInstructions<string, 'i32' | 'i64' | 'f32' | 'f64', typeof basic, undefined>
+>;
+type MemoryInstructions = ReturnType<
+  typeof getInstructions<string, 'local' | 'global' | 'table', typeof memory, undefined>
+>;
+type SIMDInstructions = ReturnType<
+  typeof getInstructions<
+    string,
+    'v128' | 'i8x16' | 'i16x8' | 'i32x4' | 'i64x2' | 'f32x4' | 'f64x2',
+    typeof simd,
+    undefined
+  >
+>;
+type AtomicInstructions = ReturnType<
+  typeof getInstructions<string, 'i32' | 'i64', typeof atomics, P.UnwrapCoder<typeof memarg>>
+>;
+type Tagged<Tag extends string, Data> = { [K in Tag]: { TAG: K; data: Data } }[Tag];
+type FCInstruction =
+  | Tagged<`${'i32' | 'i64'}.trunc_sat_${'f32' | 'f64'}_${'s' | 'u'}`, undefined>
+  | { TAG: 'memory.init'; data: { segment: bigint; mem: bigint } }
+  | Tagged<'memory.copy' | 'table.copy', { dst: bigint; src: bigint }>
+  | { TAG: 'table.init'; data: { table: bigint; elem: bigint } }
+  | Tagged<
+      'memory.drop' | 'memory.fill' | 'table.drop' | 'table.grow' | 'table.size' | 'table.fill',
+      bigint
+    >;
+type WasmInstruction =
+  | MappedTagValue<BasicInstructions & MemoryInstructions>
+  | Tagged<
+      'unreachable' | 'nop' | 'else' | 'end' | 'return' | 'drop' | 'select' | 'is_null',
+      undefined
+    >
+  | Tagged<'block' | 'loop' | 'if', P.UnwrapCoder<typeof BlockType>>
+  | Tagged<'br' | 'br_if' | 'call' | 'func', bigint>
+  | Tagged<'br_table', P.UnwrapCoder<typeof BrTableArg>>
+  | { TAG: 'call_indirect'; data: { type: bigint; table: bigint } }
+  | Tagged<'memory.size' | 'memory.grow', undefined>
+  | Tagged<'null', P.UnwrapCoder<typeof RefNullType>>
+  | Tagged<'FC', FCInstruction>
+  | Tagged<'SIMD', MappedTagValue<SIMDInstructions>>
+  | {
+      TAG: 'THREADS';
+      data:
+        | MappedTagValue<AtomicInstructions>
+        | Tagged<'atomic.notify', P.UnwrapCoder<typeof memarg>>
+        | Tagged<'atomic.fence', undefined>;
+    };
 type WasmLocal = { count: bigint; type: P.UnwrapCoder<typeof ValType> };
 type WasmCode = { locals: WasmLocal[]; instructions: WasmInstruction[] };
 type TagEntry<Tag extends number, Coder extends P.CoderType<any>> = [Tag, Coder];
@@ -210,8 +257,19 @@ const basic = {
   extend32_s:      {            i64: 0xc4                                       },
 };
 
+const laneIdx2: P.CoderType<number> = /* @__PURE__ */ laneIdx(2);
+const laneIdx4: P.CoderType<number> = /* @__PURE__ */ laneIdx(4);
+const laneIdx8: P.CoderType<number> = /* @__PURE__ */ laneIdx(8);
+const laneIdx16: P.CoderType<number> = /* @__PURE__ */ laneIdx(16);
+const laneIdx32: P.CoderType<number> = /* @__PURE__ */ laneIdx(32);
+const laneArg2: P.CoderType<LaneArg> = /* @__PURE__ */ laneArg(2);
+const laneArg4: P.CoderType<LaneArg> = /* @__PURE__ */ laneArg(4);
+const laneArg8: P.CoderType<LaneArg> = /* @__PURE__ */ laneArg(8);
+const laneArg16: P.CoderType<LaneArg> = /* @__PURE__ */ laneArg(16);
+const shuffleArg: P.CoderType<number[]> = /* @__PURE__ */ P.array(16, laneIdx32);
+
 // prettier-ignore
-const simd = /* @__PURE__ */ (() => ({
+const simd = {
   // basic
   load:                          { v128: 0x00, args: memarg                                                                 },
   load8x8_s:                     { v128: 0x01, args: memarg                                                                 },
@@ -233,23 +291,23 @@ const simd = /* @__PURE__ */ (() => ({
   xor:                           { v128: 0x51                                                                               },
   bitselect:                     { v128: 0x52                                                                               },
   any_true:                      { v128: 0x53                                                                               },
-  load8_lane:                    { v128: 0x54, args: laneArg(16)                                                            },
-  load16_lane:                   { v128: 0x55, args: laneArg(8)                                                             },
-  load32_lane:                   { v128: 0x56, args: laneArg(4)                                                             },
-  load64_lane:                   { v128: 0x57, args: laneArg(2)                                                             },
-  store8_lane:                   { v128: 0x58, args: laneArg(16)                                                            },
-  store16_lane:                  { v128: 0x59, args: laneArg(8)                                                             },
-  store32_lane:                  { v128: 0x5a, args: laneArg(4)                                                             },
-  store64_lane:                  { v128: 0x5b, args: laneArg(2)                                                             },
+  load8_lane:                    { v128: 0x54, args: laneArg16                                                            },
+  load16_lane:                   { v128: 0x55, args: laneArg8                                                             },
+  load32_lane:                   { v128: 0x56, args: laneArg4                                                             },
+  load64_lane:                   { v128: 0x57, args: laneArg2                                                             },
+  store8_lane:                   { v128: 0x58, args: laneArg16                                                            },
+  store16_lane:                  { v128: 0x59, args: laneArg8                                                             },
+  store32_lane:                  { v128: 0x5a, args: laneArg4                                                             },
+  store64_lane:                  { v128: 0x5b, args: laneArg2                                                             },
   load32_zero:                   { v128: 0x5c, args: memarg                                                                 },
   load64_zero:                   { v128: 0x5d, args: memarg                                                                 },
-  shuffle:                       { i8x16: 0x0d, args: P.array(16, laneIdx(32))                                              },
+  shuffle:                       { i8x16: 0x0d, args: shuffleArg                                              },
   swizzle:                       { i8x16: 0x0e                                                                              },
   splat:                         { i8x16: 0x0f, i16x8: 0x10, i32x4: 0x11, i64x2: 0x12, f32x4: 0x13, f64x2: 0x14             },
-  extract_lane_s:                { i8x16: 0x15, i16x8: 0x18                                                    , args: { i8x16: laneIdx(16), i16x8: laneIdx(8) } },
-  extract_lane_u:                { i8x16: 0x16, i16x8: 0x19                                                    , args: { i8x16: laneIdx(16), i16x8: laneIdx(8) } },
-  replace_lane:                  { i8x16: 0x17, i16x8: 0x1a, i32x4: 0x1c, i64x2: 0x1e, f32x4: 0x20, f64x2: 0x22, args: { i8x16: laneIdx(16), i16x8: laneIdx(8), i32x4: laneIdx(4), i64x2: laneIdx(2), f32x4: laneIdx(4), f64x2: laneIdx(2) } },
-  extract_lane:                  {                           i32x4: 0x1b, i64x2: 0x1d, f32x4: 0x1f, f64x2: 0x21, args: { i32x4: laneIdx(4), i64x2: laneIdx(2), f32x4: laneIdx(4), f64x2: laneIdx(2) } },
+  extract_lane_s:                { i8x16: 0x15, i16x8: 0x18                                                    , args: { i8x16: laneIdx16, i16x8: laneIdx8 } },
+  extract_lane_u:                { i8x16: 0x16, i16x8: 0x19                                                    , args: { i8x16: laneIdx16, i16x8: laneIdx8 } },
+  replace_lane:                  { i8x16: 0x17, i16x8: 0x1a, i32x4: 0x1c, i64x2: 0x1e, f32x4: 0x20, f64x2: 0x22, args: { i8x16: laneIdx16, i16x8: laneIdx8, i32x4: laneIdx4, i64x2: laneIdx2, f32x4: laneIdx4, f64x2: laneIdx2 } },
+  extract_lane:                  {                           i32x4: 0x1b, i64x2: 0x1d, f32x4: 0x1f, f64x2: 0x21, args: { i32x4: laneIdx4, i64x2: laneIdx2, f32x4: laneIdx4, f64x2: laneIdx2 } },
   eq:                            { i8x16: 0x23, i16x8: 0x2d, i32x4: 0x37, i64x2: 0xd6, f32x4: 0x41, f64x2: 0x47             },
   ne:                            { i8x16: 0x24, i16x8: 0x2e, i32x4: 0x38, i64x2: 0xd7, f32x4: 0x42, f64x2: 0x48             },
   lt_s:                          { i8x16: 0x25, i16x8: 0x2f, i32x4: 0x39, i64x2: 0xd8                                       },
@@ -352,7 +410,7 @@ const simd = /* @__PURE__ */ (() => ({
   relaxed_q15mulr_s:             {               i16x8: 0x111                                                               },
   relaxed_dot_i8x16_i7x16_s:     {               i16x8: 0x112                                                               },
   relaxed_dot_i8x16_i7x16_add_s: {                             i32x4: 0x113                                                 },
-}))();
+};
 
 // prettier-ignore
 const atomics = {
@@ -557,8 +615,8 @@ const BrTableArg: P.CoderType<{ targets: bigint[]; default: bigint }> = /* @__PU
     targets: P.array(LEB128, idx),
     default: idx,
   }))();
-const instruction = /* @__PURE__ */ (() =>
-  P.mappedTag(P.U8, {
+const instruction: P.CoderType<WasmInstruction> = /* @__PURE__ */ (() => {
+  const coder = P.mappedTag(P.U8, {
     /*
   TODO: fix:
 
@@ -647,7 +705,9 @@ call_indirect order is typeidx then tableidx (old toolchains used a reserved 0x0
         ...getInstructions(atomics, memarg, 'i32', 'i64'),
       }),
     ],
-  }))();
+  });
+  return coder;
+})();
 const locals: P.CoderType<WasmLocal[]> = /* @__PURE__ */ (() =>
   P.array(LEB128, P.struct({ count: LEB128, type: ValType })))();
 const codeSection: P.CoderType<WasmCode[]> = /* @__PURE__ */ (() =>

@@ -9,8 +9,8 @@ import * as utils from './utils.ts';
 const _1n = /* @__PURE__ */ BigInt(1);
 const _63n = /* @__PURE__ */ BigInt(63);
 const _64n = /* @__PURE__ */ BigInt(64);
-const I64_MASK_N = /* @__PURE__ */ BigInt(-1);
-const U64_MASK_N = /* @__PURE__ */ BigInt('0xffffffffffffffff');
+const I64_MASK_N: bigint = /* @__PURE__ */ BigInt(-1);
+const U64_MASK_N: bigint = /* @__PURE__ */ BigInt('0xffffffffffffffff');
 const I_MASK = -1;
 const U32_MASK = 0xffff_ffff;
 const U16_MASK = 0xffff;
@@ -184,70 +184,80 @@ export type TypeName = keyof TypeDict;
 // Derive sets from predicates
 type LooseSet<T extends string> = Set<T> & { has(v: string): v is T };
 type ArrVal<T extends readonly unknown[]> = T[number];
-const opsCompareFloatItems = /* @__PURE__ */ (() => ['isNaN'] as const)();
-const opsCompareBaseItems = /* @__PURE__ */ (() =>
-  ['eq', 'ne', 'lt', 'gt', 'le', 'ge', 'eqz'] as const)();
-const opsBasicItems = /* @__PURE__ */ (() =>
-  [
-    'swapEndianness',
-    'add',
-    'mul',
-    'sub',
-    'div',
-    'rem',
-    'min',
-    'max',
-    ...opsCompareBaseItems,
-  ] as const)();
-const opsShiftsItems = /* @__PURE__ */ (() => ['shr', 'shl', 'rotr', 'rotl'] as const)();
-const opsIntItems = /* @__PURE__ */ (() =>
-  ['and', 'or', 'xor', 'andnot', 'not', 'clz', 'ctz', 'popcnt', ...opsShiftsItems] as const)();
-const opsSignedItems = /* @__PURE__ */ (() => ['abs', 'neg'] as const)();
-const opsCompareItems = /* @__PURE__ */ (() =>
-  [...opsCompareBaseItems, ...opsCompareFloatItems] as const)();
-const opsFloatItems = /* @__PURE__ */ (() =>
-  ['sqrt', 'ceil', 'floor', 'trunc', 'nearest', 'copysign', ...opsCompareFloatItems] as const)();
-const opsAtomicsItems = /* @__PURE__ */ (() => ['add', 'sub', 'and', 'or', 'xor'] as const)();
-const opsVariadicItems = /* @__PURE__ */ (() =>
-  ['add', 'mul', 'and', 'xor', 'or', 'min', 'max'] as const)();
-const ops1ArgItems = /* @__PURE__ */ (() =>
-  [
-    'swapEndianness',
-    'not',
-    'clz',
-    'ctz',
-    'popcnt',
-    'abs',
-    'neg',
-    'sqrt',
-    'ceil',
-    'floor',
-    'trunc',
-    'nearest',
-    'eqz',
-    'isNaN',
-  ] as const)();
-const ops2ArgItems = /* @__PURE__ */ (() =>
-  [
-    'and',
-    'or',
-    'xor',
-    'andnot',
-    'add',
-    'mul',
-    'sub',
-    'div',
-    'rem',
-    'min',
-    'max',
-    'copysign',
-    'eq',
-    'ne',
-    'lt',
-    'gt',
-    'le',
-    'ge',
-  ] as const)();
+const opsCompareFloatItems = ['isNaN'] as const;
+const opsCompareBaseItems = ['eq', 'ne', 'lt', 'gt', 'le', 'ge', 'eqz'] as const;
+const opsBasicItems = [
+  'swapEndianness',
+  'add',
+  'mul',
+  'sub',
+  'div',
+  'rem',
+  'min',
+  'max',
+  ...opsCompareBaseItems,
+] as const;
+const opsShiftsItems = ['shr', 'shl', 'rotr', 'rotl'] as const;
+const opsIntItems = [
+  'and',
+  'or',
+  'xor',
+  'andnot',
+  'not',
+  'clz',
+  'ctz',
+  'popcnt',
+  ...opsShiftsItems,
+] as const;
+const opsSignedItems = ['abs', 'neg'] as const;
+const opsCompareItems = [...opsCompareBaseItems, ...opsCompareFloatItems] as const;
+const opsFloatItems = [
+  'sqrt',
+  'ceil',
+  'floor',
+  'trunc',
+  'nearest',
+  'copysign',
+  ...opsCompareFloatItems,
+] as const;
+const opsAtomicsItems = ['add', 'sub', 'and', 'or', 'xor'] as const;
+const opsVariadicItems = ['add', 'mul', 'and', 'xor', 'or', 'min', 'max'] as const;
+const ops1ArgItems = [
+  'swapEndianness',
+  'not',
+  'clz',
+  'ctz',
+  'popcnt',
+  'abs',
+  'neg',
+  'sqrt',
+  'ceil',
+  'floor',
+  'trunc',
+  'nearest',
+  'eqz',
+  'isNaN',
+] as const;
+const ops2ArgItems = [
+  'and',
+  'or',
+  'xor',
+  'andnot',
+  'add',
+  'mul',
+  'sub',
+  'div',
+  'rem',
+  'min',
+  'max',
+  'copysign',
+  'eq',
+  'ne',
+  'lt',
+  'gt',
+  'le',
+  'ge',
+] as const;
 type OpsCompareFloatName = ArrVal<typeof opsCompareFloatItems>;
 type OpsCompareBaseName = ArrVal<typeof opsCompareBaseItems>;
 /** Basic arithmetic and comparison operation name union. */
