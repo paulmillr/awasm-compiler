@@ -15,6 +15,21 @@ const SMALL_OPTS = { lowerSmallInt: true };
 const ONLY_OP = false; // ['neg'];
 const ONLY_TYPE = false; // ['f32', 'f64', 'f32x4', 'f64x4']; //, 'f64', 'f32x4', 'f64x4'];
 
+// Reading back what execution produced: memory holds any bit pattern, and float ops make NaN
+// payloads (f32 0xff810000 -> 0xffc10000) and -NaN (neg(NaN), sqrt(-1), max(x, NaN)). The program
+// coders reject those, and rightly so. Results are compared as values, so read every NaN as NaN.
+const read = (type, bytes) => {
+  const C = types.TypeCoders[type];
+  if (!types.FloatType.has(type)) return C.decode(bytes);
+  const out = bytes.slice();
+  const size = types.TypeCoders[types.ScalarOf(type)].size;
+  const view = new DataView(out.buffer);
+  const [get, set] = size === 4 ? ['getFloat32', 'setFloat32'] : ['getFloat64', 'setFloat64'];
+  for (let pos = 0; pos < out.length; pos += size)
+    if (Number.isNaN(view[get](pos, true))) view[set](pos, NaN, true);
+  return C.decode(out);
+};
+
 describe('Types', () => {
   const typeMods = {};
 
@@ -78,22 +93,23 @@ describe('Types', () => {
     describe(type, () => {
       const C = types.TypeCoders[type];
       const Cmask = types.TypeCoders[types.maskType(type)];
+      const dec = (i) => (i ? read(type, i) : i); // ops with fewer args leave rest undefined
       const fcArg = fc.uint8Array({ minLength: C.size, maxLength: C.size });
       const fci32Arg = fc.uint8Array({ minLength: 4, maxLength: 4 });
 
       function check(name, op, a, b, c, d, shift, checkLanes = true) {
         const res2 = [];
         if (op === 'div' || op === 'rem') {
-          const raw = C.decode(b);
+          const raw = dec(b);
           if (raw == 0 || (Array.isArray(raw) && raw.some((i) => i == 0))) return res2; // division by zero
         }
         if (op === 'swapEndianness' && types.FloatType.has(type)) {
-          const raw = C.decode(a);
+          const raw = dec(a);
           if (Number.isNaN(raw) || (Array.isArray(raw) && raw.some((i) => Number.isNaN(i))))
             return res2; // NaN cannonicalized
         }
         if (op === 'copysign' && types.FloatType.has(type)) {
-          const raw = C.decode(b);
+          const raw = dec(b);
           if (Number.isNaN(raw) || (Array.isArray(raw) && raw.some((i) => Number.isNaN(i))))
             return res2; // NaN cannonicalized (negative nan)
         }
@@ -106,12 +122,13 @@ describe('Types', () => {
           try {
             mod[`${type}_${name}`]();
           } catch (e) {
-            console.error('ERRR', type, op, C.decode(b), C.decode(a), e);
+            console.error('ERRR', type, op, dec(b), dec(a), e);
             throw e;
           }
           let res;
-          if (types.opsCompare.has(op)) res = Cmask.decode(mod.segments['state.RETMASK']);
-          else res = C.decode(mod.segments['state.RET']);
+          if (types.opsCompare.has(op))
+            res = read(types.maskType(type), mod.segments['state.RETMASK']);
+          else res = dec(mod.segments['state.RET']);
           res2.push(res);
         }
         let exp;
@@ -121,10 +138,7 @@ describe('Types', () => {
             else deepStrictEqual(r, exp);
           } catch (e) {
             console.error('-----');
-            console.error(
-              'ARGS',
-              [a, b, c, d].map((i) => (i ? C.decode(i) : i))
-            );
+            console.error('ARGS', [a, b, c, d].map(dec));
             console.error('args raw', [a, b, c, d]);
             console.error('RES2', res2, types.opsCompare.has(op), !types.SIMDType.has(type), op);
             console.error(
@@ -141,10 +155,10 @@ describe('Types', () => {
           const lanes = types.lanesOf(type);
           const Clane = types.TypeCoders[laneType];
           const laneMods = getTypeMods(laneType);
-          const Alanes = a ? C.decode(a) : undefined;
-          const Blanes = b ? C.decode(b) : undefined;
-          const Clanes = c ? C.decode(c) : undefined;
-          const Dlanes = d ? C.decode(d) : undefined;
+          const Alanes = dec(a);
+          const Blanes = dec(b);
+          const Clanes = dec(c);
+          const Dlanes = dec(d);
           for (const mod of laneMods) {
             const res = [];
             for (let i = 0; i < lanes; i++) {
@@ -154,7 +168,7 @@ describe('Types', () => {
               if (d) mod.segments['state.D'].set(Clane.encode(Dlanes[i]));
               if (shift) mod.segments['state.shift'].set(shift);
               mod[`${laneType}_${name}`]();
-              res.push(Clane.decode(mod.segments['state.RET']));
+              res.push(read(laneType, mod.segments['state.RET']));
             }
             deepStrictEqual(res, res2[0], 'perLane');
           }

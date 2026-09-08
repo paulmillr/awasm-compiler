@@ -659,7 +659,7 @@ function processInstructions(
     const len = U32(stack.pop()!);
     const value = stack.pop()!;
     const pos = U32(stack.pop()!);
-    return `memory.fill(${value}, ${pos}, ${ADD(pos, len)})`;
+    return `__awasm_fill(${value}, ${pos}, ${ADD(pos, len)})`;
   } else if (instr.TAG === 'memory.copy') {
     // [dstPos, srcPos, len]
     const len = U32(stack.pop()!);
@@ -989,9 +989,10 @@ function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true, sta
         provides: stackProvides.concat(provides !== undefined ? provides : []),
         aliases: { ...aliases },
       });
+      // A peek preserves branch operands, not the memory snapshots already emitted above.
+      stackLines = [];
       if (!peek) {
         stackArgs = new Set();
-        stackLines = [];
         stackProvides = [];
         stackControl = false;
       }
@@ -1058,7 +1059,7 @@ function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true, sta
       }
       return res;
     }
-    if (!varMutable.has(id) && !opts.jsStateArray) res = `const ${res}`;
+    if (!opts.jsStateArray) res = `${varMutable.has(String(id)) ? 'var' : 'const'} ${res}`;
     return res;
   };
   const flushPending = () => {
@@ -1105,7 +1106,8 @@ function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true, sta
       tails.reverse(); // they will eat stack in reverse order? (not sure!)
       const live: number[] = [];
       const pushes: { idx: number; value: string }[] = [];
-      for (let i = 0; i < outs.length; i++) {
+      // Preserve stack-pop order: later result assignments may reuse the same local.
+      for (let i = outs.length - 1; i >= 0; i--) {
         const { idx: id, tee } = tails[i];
         if (id === undefined) {
           // Dropped typed-block identity results are still readable from the block state temp.
@@ -1695,6 +1697,7 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
     .map((fn) => generateInstructions(fixInstructions(fn), opts, true, stateArrayIdx++))
     .join('\n');
   const need = (name: string) => new RegExp(`\\b${name}\\b`).test(fnBody);
+  const needFill = need('__awasm_fill');
   const needEnv = !!modMemory.import || mod.functions.some((f) => f.import);
   let out = '\n';
   if (needEnv) out += `const env = _imports.env;\n`;
@@ -1704,13 +1707,28 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
   out += `if (!(__buf instanceof ${bufType})) throw new Error('wrong buffer');\n`;
   // Internal stuff
   out += '\n';
-  if (need('memory')) out += `const memory = new Uint8Array(__buf);\n`;
+  if (need('memory') || needFill) out += `const memory = new Uint8Array(__buf);\n`;
   if (need('memory_i8')) out += `const memory_i8 = new Int8Array(__buf);\n`;
   if (need('memory_u16')) out += `const memory_u16 = new Uint16Array(__buf);\n`;
   if (need('memory_i16')) out += `const memory_i16 = new Int16Array(__buf);\n`;
   if (need('memory_u32')) out += `const memory_u32 = new Uint32Array(__buf);\n`;
-  if (need('memory_i32')) out += `const memory_i32 = new Int32Array(__buf);\n`;
+  if (need('memory_i32') || needFill)
+    out +=
+      `const memory_i32 = new Int32Array(__buf` +
+      `${need('memory_i32') ? '' : ', 0, __buf.byteLength >>> 2'});\n`;
   if (need('memory_view')) out += `const memory_view = new DataView(__buf);\n`;
+  // Short aligned fills avoid the native bulk-operation overhead. Keep the
+  // native fallback for clamped ranges and detached or empty memory views.
+  if (needFill)
+    out += `function __awasm_fill(value, start, end) {
+  if (memory.length && start >= 0 && end >= start && end <= memory_i32.byteLength &&
+      end - start <= 128 && (start | 0) === start && (end | 0) === end && !((start | end) & 3)) {
+    const word = (value & 255) * 0x01010101;
+    for (let i = start >>> 2; i < end >>> 2; i++) memory_i32[i] = word;
+    return memory;
+  }
+  return memory.fill(value, start, end);
+}\n`;
   const importFns: Record<string, string[]> = {};
   for (const f of mod.functions.filter((f) => f.import)) {
     const modName = f.module || 'env';

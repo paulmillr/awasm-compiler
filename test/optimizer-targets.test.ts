@@ -386,7 +386,7 @@ describe('Optimizer target tests', () => {
       mod,
       'i32.const 0|i32.load 2:0|local.set 1|i32.const 0|local.get 0|i32.store 2:0',
       'local.get 1|local.get 0|i32.const 1|i32.const 2|i32.add|i32.add|i32.add',
-      'local.tee 2|end'
+      'local.tee 1|end'
     );
   });
 
@@ -1095,7 +1095,7 @@ describe('Optimizer target tests', () => {
         instructions: wasmFn?.instructions,
       },
       {
-        locals: [{ type: 'i32', count: 2 }],
+        locals: [{ type: 'i32', count: 1 }],
         instructions: [
           { TAG: 'local.get', data: 0n },
           { TAG: 'i32.const', data: 1n },
@@ -1105,7 +1105,7 @@ describe('Optimizer target tests', () => {
           { TAG: 'i32.sub' },
           { TAG: 'local.get', data: 1n, info: 'first' },
           { TAG: 'i32.add' },
-          { TAG: 'local.tee', data: 2n },
+          { TAG: 'local.tee', data: 1n },
           { TAG: 'end' },
         ],
       }
@@ -1485,8 +1485,9 @@ if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');
 
 function run(v0) {
     
-    const v1 = ((1 + v0) | 0);
-return ((v1 + v1) | 0);
+    var v1 = ((1 + v0) | 0);
+var v1 = ((v1 + v1) | 0);
+return v1;
 }
 const instance = { exports: {run, memory: { buffer: __buf }}};
 

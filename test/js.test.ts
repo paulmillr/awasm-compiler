@@ -111,6 +111,42 @@ describe('JS', () => {
     deepStrictEqual(jsMod.skip_set(1), 42);
     deepStrictEqual(jsMod.skip_set(0), 7);
   });
+  it('call tails preserve assignment order when result storage is reused', () => {
+    for (const tails of [
+      ['local.set', 'local.set', 'local.set'],
+      ['drop', 'local.set', 'local.tee'],
+      ['local.set', 'drop', 'local.tee'],
+    ]) {
+      const outputs = ['i32', 'i32', 'i32'];
+      const mod = {
+        functions: [
+          { name: 'seed', import: true, inputs: [], outputs },
+          {
+            name: 'run',
+            export: true,
+            inputs: [],
+            outputs: ['i32'],
+            locals: [{ type: 'i32', count: 1 }],
+            instructions: [
+              { TAG: 'call', data: 'seed', opts: { inputsCnt: 0, outTypes: outputs } },
+              ...tails.map((TAG) => (TAG === 'drop' ? { TAG } : { TAG, data: 0n })),
+              ...(tails.at(-1) === 'local.tee' ? [] : [{ TAG: 'local.get', data: 0n }]),
+              { TAG: 'end' },
+            ],
+          },
+        ],
+      };
+      const env = { seed: () => [11, 22, 33] };
+      const native = js.exec(
+        js.wrapModule(mod, js.wrapWASM(mod, wasm.createWasm(mod as any)), {}),
+        {
+          env,
+        }
+      );
+      const fallback = js.exec(js.wrapModule(mod, js.createJS(mod as any), {}), { env });
+      deepStrictEqual([native.run(), fallback.run()], [11, 11]);
+    }
+  });
   it('genWASM', () => {
     return;
     const code = wasm.createWasm({

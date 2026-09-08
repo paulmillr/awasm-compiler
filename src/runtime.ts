@@ -9,6 +9,7 @@ import { Module, array } from './module.ts';
 import type { TypeName } from './types.ts';
 import * as types from './types.ts';
 import { IntType, ScalarType, SignedType, Width64, opsForType } from './types.ts';
+import { createView } from './utils.ts';
 
 const _32n = /* @__PURE__ */ BigInt(32);
 const U32_MASK_N = /* @__PURE__ */ BigInt(0xffffffff);
@@ -257,6 +258,13 @@ function getTypes(mod: any) {
       const res: Record<string, any> = {};
       const isI64Lane = types.Width64.has(vTypeName) && types.IntType.has(vTypeName);
       const laneSigned = isI64Lane && SignedType.has(vTypeName);
+      // swapEndianness/swizzle/shuffle just move bytes around. Lanes map to bytes directly: value
+      // coders would validate and canonicalize, and a permutation can legitimately produce any bit
+      // pattern, including a NaN they refuse to decode.
+      const laneSize = types.sizeof(typeName);
+      const laneKind = types.FloatType.has(typeName)
+        ? `Float${laneSize * 8}`
+        : `${SignedType.has(typeName) ? 'Int' : 'Uint'}${laneSize * 8}`;
       const encodeVals = (vals: any[]) => {
         if (!isI64Lane) return types.TypeCoders[vTypeName].encode(vals as any);
         const bigs = vals.map((v) =>
@@ -267,9 +275,18 @@ function getTypes(mod: any) {
         return types.TypeCoders[vTypeName].encode(bigs as any);
       };
       const decodeVals = (bytes: TArg<Uint8Array>) => {
-        const vals = types.TypeCoders[vTypeName].decode(bytes as any);
-        if (!isI64Lane) return vals;
-        return vals.map((v: bigint) => split64(laneSigned, v));
+        const view = createView(bytes as Uint8Array);
+        const out = new Array(bytes.length / laneSize);
+        for (let i = 0; i < out.length; i++) {
+          const pos = i * laneSize;
+          if (!isI64Lane) out[i] = (view as any)[`get${laneKind}`](pos, true);
+          else
+            out[i] = {
+              r0: view.getUint32(pos, true),
+              r1: laneSigned ? view.getInt32(pos + 4, true) : view.getUint32(pos + 4, true),
+            };
+        }
+        return out;
       };
       const maskVecType = types.maskType(vTypeName);
       const maskLaneType = types.ScalarOf(maskVecType);

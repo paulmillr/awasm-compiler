@@ -1,7 +1,7 @@
 import { describe, it } from './jsbt.js';
 import * as P from 'micro-packed';
 import { deepStrictEqual, throws } from 'node:assert';
-import { FnOp, ModuleGraph, toJs, toMod, toWasm } from '../src/codegen.ts';
+import { FnOp, ModuleGraph, __TEST, toJs, toMod, toWasm } from '../src/codegen.ts';
 import * as js from '../src/js.ts';
 import { createJS, exec, wrapModule, wrapWASM } from '../src/js.ts';
 import * as memory from '../src/memory.ts';
@@ -43,6 +43,284 @@ const CODERS_BE = {
 const SLOW = false;
 
 describe('Codegen', () => {
+  it('temporary locals preserve operand stack values when storage is reused', () => {
+    const fn = {
+      name: 'run',
+      export: true,
+      inputs: [],
+      outputs: ['i32', 'i32'],
+      locals: [{ type: 'i32', count: 2 }],
+      instructions: [
+        { TAG: 'i32.const', data: 7n },
+        { TAG: 'local.set', data: 0n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.const', data: 9n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'end' },
+      ],
+    };
+    const changed = structuredClone(fn);
+    __TEST.reuseLocals(changed);
+    deepStrictEqual(changed, {
+      ...fn,
+      locals: [{ type: 'i32', count: 1 }],
+      instructions: fn.instructions.map((op) =>
+        op.TAG.startsWith('local.') ? { ...op, data: 0n } : op
+      ),
+    });
+    for (const current of [fn, changed]) {
+      const mod = { name: 'locals', memory: { size: 65536, export: true }, functions: [current] };
+      const native = new WebAssembly.Instance(new WebAssembly.Module(wasm.createWasm(mod as any)))
+        .exports;
+      const fallback = exec(wrapModule(mod as any, createJS(mod as any), {}));
+      for (let i = 0; i < 3; i++) {
+        deepStrictEqual((native.run as Function)(), [7, 9]);
+        deepStrictEqual(fallback.run(), [7, 9]);
+      }
+    }
+  });
+  it('temporary locals retain parameters, initial reads and values crossing control flow', () => {
+    const fn = {
+      name: 'run',
+      inputs: ['i32'],
+      outputs: ['i32'],
+      locals: [{ type: 'i32', count: 3 }],
+      instructions: [
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'block', data: 'void', hoist: [1] },
+        { TAG: 'local.get', data: 2n },
+        { TAG: 'drop' },
+        { TAG: 'i32.const', data: 3n },
+        { TAG: 'local.set', data: 3n },
+        { TAG: 'end' },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'local.get', data: 3n },
+        { TAG: 'i32.add' },
+        { TAG: 'end' },
+      ],
+    };
+    const expected = structuredClone(fn);
+    __TEST.reuseLocals(fn);
+    deepStrictEqual(fn, expected);
+  });
+  it('temporary locals remap shared instructions without changing their source', () => {
+    const get = { TAG: 'local.get', data: 2n };
+    const fn = {
+      name: 'run',
+      export: true,
+      inputs: [],
+      outputs: ['i32'],
+      locals: [{ type: 'i32', count: 3 }],
+      instructions: [
+        { TAG: 'i32.const', data: 7n },
+        { TAG: 'local.set', data: 1n },
+        { TAG: 'local.get', data: 1n },
+        { TAG: 'drop' },
+        { TAG: 'i32.const', data: 100n },
+        { TAG: 'local.set', data: 0n },
+        { TAG: 'i32.const', data: 9n },
+        { TAG: 'local.set', data: 2n },
+        get,
+        get,
+        { TAG: 'i32.add' },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.add' },
+        { TAG: 'end' },
+      ],
+    };
+    const before = structuredClone(fn);
+    const changed = { ...fn };
+    __TEST.reuseLocals(changed);
+    const mod = { name: 'shared', memory: { size: 65536, export: true }, functions: [changed] };
+    const native = new WebAssembly.Instance(new WebAssembly.Module(wasm.createWasm(mod as any)))
+      .exports;
+    const fallback = exec(wrapModule(mod as any, createJS(mod as any), {}));
+    deepStrictEqual([(native.run as Function)(), fallback.run()], [118, 118]);
+    deepStrictEqual(fn, before);
+    deepStrictEqual(changed, {
+      ...before,
+      locals: [{ type: 'i32', count: 2 }],
+      instructions: before.instructions.map((op) =>
+        op.TAG.startsWith('local.') ? { ...op, data: [0n, 0n, 1n][Number(op.data)] } : op
+      ),
+    });
+  });
+  it('JS byte fills retain clamping and imported memory behavior', () => {
+    for (const size of [0, 1, 3, 4, 257])
+      for (const shared of [false, true]) {
+        const mod = {
+          name: 'fills',
+          memory: { size, import: true, shared, export: true },
+          functions: [
+            {
+              name: 'fill',
+              export: true,
+              inputs: ['i32', 'i32', 'i32'],
+              outputs: [],
+              locals: [],
+              instructions: [
+                { TAG: 'local.get', data: 0n },
+                { TAG: 'local.get', data: 1n },
+                { TAG: 'local.get', data: 2n },
+                { TAG: 'memory.fill', data: 0 },
+                { TAG: 'end' },
+              ],
+            },
+          ],
+        };
+        const buffer = shared ? new SharedArrayBuffer(size) : new ArrayBuffer(size);
+        const out = exec(wrapModule(mod as any, createJS(mod as any), {}), {
+          env: { _memory: { buffer } },
+        });
+        const expected = new Uint8Array(size);
+        for (const start of [0, 1, 4, 63, 64, 127, 128, 255, 256, -1, 0x80000000])
+          for (const len of [0, 1, 4, 32, 64, 128, 129, 257, -1])
+            for (const value of [0, 511, -1]) {
+              out.memory.fill(165);
+              expected.fill(165);
+              expected.fill(value, start >>> 0, (start >>> 0) + (len >>> 0));
+              out.fill(start, value, len);
+              deepStrictEqual(out.memory, expected);
+            }
+        if (!shared) {
+          structuredClone(buffer, { transfer: [buffer] });
+          throws(() => out.fill(0, 0, 0), TypeError);
+        }
+      }
+  });
+  it('byte fills preserve exact ranges in JS and Wasm', () => {
+    const mod = new Module('fills')
+      .mem('data', array('u8', {}, 257))
+      .fn('__awasm_fill', ['u32', 'u32', 'u32'], 'void', (f, start, len, value) => {
+        f.memory.data.as8().range(start, len).fill(value);
+      });
+    for (const compile of [toJs, toWasm]) {
+      const out = exec(compile(mod));
+      const expected = new Uint8Array(out.memory.length);
+      for (const start of [0, 1, 3, 4, 31, 32, 63, 64, 127, 128, 255, 257])
+        for (const len of [0, 1, 3, 4, 31, 32, 63, 64, 127, 128, 129, 257])
+          for (const value of [0, 1, 255, 256, 511, 0xffffffff]) {
+            if (start + len > 257) continue;
+            out.memory.fill(165);
+            expected.fill(165);
+            expected.fill(value, start, start + len);
+            out.__awasm_fill(start, len, value);
+            deepStrictEqual(out.memory, expected);
+          }
+    }
+  });
+  it('memory snapshots survive conditional branch fallthrough', () => {
+    const mod = new Module('snapshots')
+      .mem('data', array('u32', {}, 5))
+      .fn('run', ['u32'], 'void', (f, n) => {
+        const { u32: T, u64 } = f.types;
+        const data = f.memory.data;
+        const flags = T.or(data[0].get(), data[1].get());
+        f.doN1([u64.const(0)], n, (_i, count) => {
+          f.ifElse(
+            T.and(
+              u64.eqz(count),
+              T.eqz(T.or(data[0].get(), data[1].get(), data[2].get(), data[3].get()))
+            ),
+            [],
+            () => {
+              data[4].set(T.const(7));
+            },
+            () => {
+              data[4].set(T.add(flags, T.const(9)));
+            }
+          );
+          return [u64.add(count, u64.const(1))];
+        });
+      });
+    for (const compile of [toJs, toWasm])
+      for (const optimize of [false, true])
+        for (const jsStateArray of [false, true]) {
+          const out = exec(compile(mod, { optimize, jsStateArray }));
+          const data = new Uint32Array(out.segments.data.buffer, out.segments.data.byteOffset, 5);
+          for (const [a, b] of [
+            [0, 0],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+            [0xffffffff, 0],
+          ]) {
+            data.set([a, b, 0, 0, 0]);
+            out.run(1);
+            deepStrictEqual(Array.from(data), [a, b, 0, 0, a || b ? ((a | b) + 9) >>> 0 : 7]);
+            out.run(2);
+            deepStrictEqual(Array.from(data), [a, b, 0, 0, ((a | b) + 9) >>> 0]);
+          }
+        }
+  });
+  it('thread batches count main separately from online workers', () => {
+    const mod = new Module('participants')
+      .mem('data', array('u32', {}, 32))
+      .mem('owners', array('u32', {}, 32))
+      .importFn('owner', [], 'u32')
+      .batchFn('run', { lanes: 4, perThread: 4 }, ['u32'], (f, lanes, pos, _perBatch, seed) => {
+        const T = f.getType('u32', lanes);
+        const [owner] = f.functions.owner.call();
+        f.memory.data
+          .lanes(lanes)
+          [pos].set(T.add(T.fromN('u32', seed), T.fromN('u32', pos), T.laneOffsets()));
+        f.memory.owners.lanes(lanes)[pos].set(T.fromN('u32', owner));
+      });
+    for (const compile of [toJs, toWasm])
+      for (const useSIMD of [false, true])
+        for (const threadLimit of [undefined, 1, 2]) {
+          let active = 0;
+          let mask = 0;
+          let out: any;
+          const pool = {
+            install: () => 0,
+            online: () => mask,
+            notify(_id: number, selected: number) {
+              for (let id = 1; id < 32; id++)
+                if (selected & (1 << id)) {
+                  active = id;
+                  out.initWorker(id, 0, 1);
+                }
+              active = 0;
+            },
+          };
+          out = exec(
+            compile(mod, { useThreads: true, useSIMD, threadLimit }),
+            { env: { owner: () => active } },
+            pool
+          );
+          for (const online of [[], [1], [2, 5], [31]]) {
+            for (let id = 1; id < 32; id++) out.stopWorker(id);
+            mask = online.reduce((bits, id) => (bits | (1 << id)) >>> 0, 0);
+            for (const id of online) out.initWorker(id, 1, 0);
+            for (const count of [0, 1, 2, 7, 16])
+              for (const perBatch of [1, 8]) {
+                out.segments.data.fill(0);
+                out.segments.owners.fill(0);
+                out.run(3, count, perBatch, 100);
+                const data = new Uint32Array(32);
+                const owners = new Uint32Array(32);
+                const want = Math.ceil(count / Math.max(1, Math.ceil(4 / perBatch)));
+                const participants = Math.max(
+                  1,
+                  Math.min(count, online.length + 1, want, threadLimit || 32)
+                );
+                const chunk = Math.ceil(count / participants);
+                for (let i = 0; i < count; i++) {
+                  data[i + 3] = 103 + i;
+                  const shard = Math.floor(i / chunk);
+                  owners[i + 3] = shard ? online[shard - 1] : 0;
+                }
+                deepStrictEqual(
+                  { data: utils.u32(out.segments.data), owners: utils.u32(out.segments.owners) },
+                  { data, owners }
+                );
+              }
+          }
+        }
+  });
   describe('Basic', () => {
     it('Basic', () => {
       const m = new Module('basicTest');
@@ -8620,15 +8898,6 @@ describe('Review regressions', () => {
     };
     const native = wrapWASM(mod as any, wasm.createWasm(mod as any), {});
     const generated = createJS(mod as any);
-    deepStrictEqual(
-      generated
-        .split('\n')
-        .filter((line) => line.includes('memory.fill') || line.includes('copyWithin')),
-      [
-        '    memory.fill(91, 2147483648, 2147483649)',
-        '    memory.copyWithin(2147483649, 2147483648, 2147483649);',
-      ]
-    );
     deepStrictEqual(
       {
         native: [run(native, 'fillHigh'), run(native, 'copyHigh')],

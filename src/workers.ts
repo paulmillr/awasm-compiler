@@ -301,7 +301,7 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
               }
               // len/pos?
               const [online] = f.functions._worker_onlineBridge.call();
-              const W = u32.popcnt(online);
+              const W = u32.add(u32.popcnt(online), u32.const(1)); // online excludes main
               const need0 = u32.min(
                 len,
                 W,

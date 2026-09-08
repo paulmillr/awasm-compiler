@@ -1941,6 +1941,93 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   // console.dir(ops, { depth: null });
   return res;
 }
+// Share temporary storage only when every reference stays in one straight-line region.
+// Parameters, initial reads and values crossing control flow keep separate storage.
+const reuseLocals = (fn: any) => {
+  if (!fn.instructions || !fn.locals) return;
+  const base = fn.inputs.length;
+  const types: string[] = fn.locals.flatMap((g: any) => Array(Number(g.count)).fill(g.type));
+  const spans = types.map((type, i) => ({
+    type,
+    id: base + i,
+    start: -1,
+    end: -1,
+    region: -1,
+    pinned: false,
+  }));
+  let region = 0;
+  for (let i = 0; i < fn.instructions.length; i++) {
+    const op = fn.instructions[i];
+    for (const id of op.hoist || []) if (id >= base) spans[id - base].pinned = true;
+    if (
+      [
+        'block',
+        'loop',
+        'if',
+        'else',
+        'end',
+        'br',
+        'br_if',
+        'br_table',
+        'return',
+        'unreachable',
+      ].includes(op.TAG)
+    )
+      region++;
+    if (!['local.get', 'local.set', 'local.tee'].includes(op.TAG)) continue;
+    const id = Number(op.data);
+    if (id < base) continue;
+    const span = spans[id - base];
+    if (span.start < 0) {
+      span.start = i;
+      span.region = region;
+      if (op.TAG === 'local.get') span.pinned = true;
+    }
+    span.end = i;
+    if (span.region !== region) span.pinned = true;
+  }
+  const map = Array.from({ length: base }, (_, i) => i),
+    assigned: string[] = [];
+  for (const span of spans)
+    if (span.pinned || span.start < 0) {
+      map[span.id] = base + assigned.length;
+      assigned.push(span.type);
+    }
+  const pools = new Map<string, { id: number; end: number }[]>();
+  for (const span of spans
+    .filter((s) => !s.pinned && s.start >= 0)
+    .sort((a, b) => a.start - b.start)) {
+    const key = `${span.region}:${span.type}`;
+    if (!pools.has(key)) pools.set(key, []);
+    const pool = pools.get(key)!;
+    let slot = pool.find((s) => s.end < span.start);
+    if (!slot) {
+      slot = { id: base + assigned.length, end: span.end };
+      assigned.push(span.type);
+      pool.push(slot);
+    }
+    slot.end = span.end;
+    map[span.id] = slot.id;
+  }
+  if (assigned.length === types.length) return;
+  const groups: { type: string; count: number }[] = [];
+  for (const type of assigned) {
+    if (groups.at(-1)?.type === type) groups.at(-1)!.count++;
+    else groups.push({ type, count: 1 });
+  }
+  fn.instructions = fn.instructions.map((instr: any) => {
+    // Positions can share an instruction object; never remap the same object twice.
+    const op = { ...instr };
+    if (['local.get', 'local.set', 'local.tee'].includes(op.TAG))
+      op.data = BigInt(map[Number(op.data)]);
+    if (op.hoist) op.hoist = op.hoist.map((id: number) => map[id]);
+    return op;
+  });
+  fn.locals = groups;
+};
+
+export const __TEST = /* @__PURE__ */ Object.freeze({ reuseLocals });
+
 const peepholeInstrs = (ops: any[]) => {
   const res = [];
   const intType = (tag: string) =>
@@ -2214,6 +2301,7 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
   // A few lowering paths can leave final store/copy shapes after per-function emission; sweep once here too.
   for (const fn of fns) if (fn.instructions) fn.instructions = peepholeInstrs(fn.instructions);
   // Always sort functions, so there are minimal changes in generated code
+  for (const fn of fns) reuseLocals(fn);
   fns.sort((a, b) => a.name.localeCompare(b.name));
   // Read once because CompilerOpts may be supplied through a getter or Proxy.
   const opNgrams = opts.opNgrams;
