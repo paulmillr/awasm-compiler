@@ -63,6 +63,10 @@ type WasmInstruction =
     };
 type WasmLocal = { count: bigint; type: P.UnwrapCoder<typeof ValType> };
 type WasmCode = { locals: WasmLocal[]; instructions: WasmInstruction[] };
+type WasmDataSegment =
+  | { TAG: 'active'; data: { offset: WasmInstruction[]; bytes: TRet<Uint8Array> } }
+  | { TAG: 'passive'; data: TRet<Uint8Array> }
+  | { TAG: 'activeMem'; data: { mem: bigint; offset: WasmInstruction[]; bytes: TRet<Uint8Array> } };
 type TagEntry<Tag extends number, Coder extends P.CoderType<any>> = [Tag, Coder];
 type MappedTagValue<T> = P.Values<{
   [K in keyof T]: T[K] extends TagEntry<number, infer Coder>
@@ -712,6 +716,29 @@ const locals: P.CoderType<WasmLocal[]> = /* @__PURE__ */ (() =>
   P.array(LEB128, P.struct({ count: LEB128, type: ValType })))();
 const codeSection: P.CoderType<WasmCode[]> = /* @__PURE__ */ (() =>
   section(P.prefix(LEB128, P.struct({ locals, instructions: P.array(null, instruction) }))))();
+const constExpr: P.CoderType<WasmInstruction[]> = /* @__PURE__ */ (() =>
+  P.wrap({
+    encodeStream(w, value: WasmInstruction[]) {
+      for (const i of value) instruction.encodeStream(w, i);
+    },
+    decodeStream(r) {
+      const res: WasmInstruction[] = [];
+      while (true) {
+        const i = instruction.decodeStream(r);
+        res.push(i);
+        if (i.TAG === 'end') break;
+      }
+      return res;
+    },
+  }))();
+const dataSection: P.CoderType<WasmDataSegment[]> = /* @__PURE__ */ (() =>
+  section(
+    P.mappedTag(LEB128_32, {
+      active: [0, P.struct({ offset: constExpr, bytes: P.bytes(LEB128) })],
+      passive: [1, P.bytes(LEB128)],
+      activeMem: [2, P.struct({ mem: idx, offset: constExpr, bytes: P.bytes(LEB128) })],
+    })
+  ))();
 const functionsSection: P.CoderType<bigint[]> = /* @__PURE__ */ (() => section(idx))();
 type WasmSections = {
   custom: TagEntry<0, P.CoderType<{ name: string; data: Uint8Array }>>;
@@ -725,7 +752,7 @@ type WasmSections = {
   start: TagEntry<8, typeof idx>;
   element: TagEntry<9, typeof stubSection>;
   code: TagEntry<10, typeof codeSection>;
-  data: TagEntry<11, typeof stubSection>;
+  data: TagEntry<11, typeof dataSection>;
 };
 const wasmSections: WasmSections = /* @__PURE__ */ (() => ({
   custom: tagEntry(0, P.prefix(LEB128, P.struct({ name: P.string(LEB128), data: P.bytes(null) }))),
@@ -739,7 +766,7 @@ const wasmSections: WasmSections = /* @__PURE__ */ (() => ({
   start: tagEntry(8, idx), // [Function Index (varuint32)]
   element: tagEntry(9, stubSection), // [Count (varuint32)] [Element Entries (sequence)]
   code: tagEntry(10, codeSection),
-  data: tagEntry(11, stubSection),
+  data: tagEntry(11, dataSection),
 }))();
 
 /** Coder for top-level Wasm sections. */
@@ -773,6 +800,8 @@ export type WasmModule = {
     /** Optional maximum size in bytes before page rounding. */
     maximum?: number;
   };
+  /** Optional static data segments copied into linear memory at instantiation. */
+  data?: { offset: number; bytes: Uint8Array }[];
   /** Lowered function declarations and bodies. */
   functions: {
     name: string;
@@ -961,6 +990,35 @@ export function createWasm(mod: WasmModule): TRet<Uint8Array> {
     });
   }
   if (functions.length !== code.length) throw new Error('functions.length!==code.length');
+  const data: P.UnwrapCoder<typeof dataSection> = [];
+  if (mod.data !== undefined) {
+    aarray(mod.data, 'mod.data');
+    for (const seg of mod.data) {
+      if (!P.utils.isPlainObject(seg))
+        throw new TypeError(`"mod.data[]" expected object, got type=${typeof seg}`);
+      if (!Number.isSafeInteger(seg.offset) || seg.offset < 0)
+        throw new RangeError(
+          `data segment offset must be non-negative safe integer: ${seg.offset}`
+        );
+      if (!(seg.bytes instanceof Uint8Array))
+        throw new TypeError(`data segment bytes expected Uint8Array, got type=${typeof seg.bytes}`);
+      if (seg.offset + seg.bytes.length > modMemory.size)
+        throw new RangeError(
+          `data segment [${seg.offset}, ${seg.offset + seg.bytes.length}) exceeds memory size ${modMemory.size}`
+        );
+      if (!seg.bytes.length) continue;
+      data.push({
+        TAG: 'active',
+        data: {
+          offset: [
+            { TAG: 'i32.const', data: BigInt(seg.offset) } as any,
+            { TAG: 'end', data: undefined },
+          ],
+          bytes: seg.bytes as TRet<Uint8Array>,
+        },
+      });
+    }
+  }
   const sections: P.UnwrapCoder<typeof wasmSection>[] = [];
   if (types.length) sections.push({ TAG: 'types', data: types });
   if (imports.length) sections.push({ TAG: 'imports', data: imports });
@@ -968,5 +1026,6 @@ export function createWasm(mod: WasmModule): TRet<Uint8Array> {
   if (memory.length) sections.push({ TAG: 'memory', data: memory });
   if (exports.length) sections.push({ TAG: 'exports', data: exports });
   if (code.length) sections.push({ TAG: 'code', data: code });
+  if (data.length) sections.push({ TAG: 'data', data });
   return wasmBinary.encode({ version: 1, sections }) as TRet<Uint8Array>;
 }

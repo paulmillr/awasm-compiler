@@ -866,7 +866,14 @@ export class ModuleGraph {
     return this.subgraph(
       'function',
       name,
-      { inputs: [], outputs: [], memOps: {}, opts: {}, embedFns: {}, embedPos: 0 },
+      {
+        inputs: [],
+        outputs: [],
+        memOps: {},
+        opts: { export: fnDef.export !== false },
+        embedFns: {},
+        embedPos: 0,
+      },
       (_mod, fnIdx) => {
         const fnNode = as(this.ops.get(fnIdx), 'function');
         let out = fnDef.cb(
@@ -1343,6 +1350,8 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       );
       if (types.SIMDType.has(n.type) && n.opts.zeroLoad)
         maxAlign = utils.wasmAlign(n.opts.zeroLoad / 8);
+      if (types.SIMDType.has(n.type) && n.opts.splatLoad)
+        maxAlign = utils.wasmAlign(n.opts.splatLoad / 8);
       if (n.opts.use32x2) maxAlign = 3;
       const isAtomic = n.op.startsWith('atomic');
       let align = n.opts.align || 0;
@@ -1528,6 +1537,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         // js only!
         'low_big',
         'high_big',
+        'join_big',
         'splat',
         'reinterpret_f32',
         'reinterpret_i32',
@@ -1592,6 +1602,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           else if (n.type === 'u64' && n.opts.size === 32) tag = 'i64.load32_u';
           else if (isVec && n.opts.zeroLoad === 32) tag = 'v128.load32_zero';
           else if (isVec && n.opts.zeroLoad === 64) tag = 'v128.load64_zero';
+          else if (isVec && n.opts.splatLoad) tag = `v128.load${n.opts.splatLoad}_splat`;
           else if (n.type.startsWith('i') && n.opts.use32x2) tag = 'v128.load32x2_s';
           else if (n.type.startsWith('u') && n.opts.use32x2) tag = 'v128.load32x2_u';
           else if (n.opts.size !== undefined)
@@ -1937,7 +1948,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   const res = {
     inputs: fnNode.inputs.map((i) => types.normType(i)),
     outputs: getRetTypes(fnNode.outputs),
-    export: true,
+    export: fnNode.opts?.export !== false,
     locals,
     instructions: ops,
   };
@@ -2068,7 +2079,23 @@ const peepholeInstrs = (ops: any[]) => {
     const type = intType(tag);
     const cmp = invertCmp(tag);
     const mask = tag2 && narrowStoreMask(tag2);
-    if (type && tag === `${type}.const` && op.data == 0 && tag1 === `${type}.eq`) {
+    const loadSplat =
+      (tag === 'i32.load8_u' || tag === 'i32.load8_s') && tag1 === 'i8x16.splat'
+        ? 'v128.load8_splat'
+        : (tag === 'i32.load16_u' || tag === 'i32.load16_s') && tag1 === 'i16x8.splat'
+          ? 'v128.load16_splat'
+          : (tag === 'i32.load' && tag1 === 'i32x4.splat') ||
+              (tag === 'f32.load' && tag1 === 'f32x4.splat')
+            ? 'v128.load32_splat'
+            : (tag === 'i64.load' && tag1 === 'i64x2.splat') ||
+                (tag === 'f64.load' && tag1 === 'f64x2.splat')
+              ? 'v128.load64_splat'
+              : undefined;
+    if (loadSplat) {
+      // Single-use scalar load immediately splatted to a vector fuses into native load*_splat.
+      res.push({ TAG: loadSplat, data: op.data });
+      i++;
+    } else if (type && tag === `${type}.const` && op.data == 0 && tag1 === `${type}.eq`) {
       res.push({ TAG: `${type}.eqz` });
       i++;
     } else if (cmp && tag1 === 'i32.eqz') {
@@ -2248,6 +2275,7 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
   // - write always exist and won't be removed from graph
   // - write position is always the same
   const memory: Record<string, any> = {};
+  const data: { offset: number; bytes: Uint8Array }[] = [];
   let memPos = 0;
   for (const [name, def] of Object.entries(mod.memory) as any) {
     if (def.kind) {
@@ -2255,6 +2283,13 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
       const spec = def.opts.batch ? (array as any)(def, {}, BATCH_SIZE) : def;
       const { pos, opts, pre } = allocateMemSpec(memPos, spec);
       memory[name] = { ...opts, pre };
+      if (def.init !== undefined) {
+        if (def.init.length > opts.size)
+          throw new RangeError(
+            `memory "${name}" init length ${def.init.length} exceeds segment size ${opts.size}`
+          );
+        if (def.init.length > 0) data.push({ offset: opts.pos, bytes: new Uint8Array(def.init) });
+      }
       memPos = pos;
     }
   }
@@ -2322,6 +2357,7 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
       maximum: opts.noMaximumLimit && !opts.useThreads ? undefined : memPos,
       shared: opts.useThreads,
     },
+    ...(data.length ? { data } : {}),
     functions: fns as any,
   };
   return { wasmMod, memory, importEmbed };

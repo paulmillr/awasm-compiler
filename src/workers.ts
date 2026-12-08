@@ -97,7 +97,7 @@ export function addBatch(mod: Module, opts: CompilerOpts): Module<{}, {}> {
     if (!fn.batch) continue;
     delete (res as any).functions[name]; // remove old version
     const fnArgs = ['u32', 'u32', 'u32', ...fn.inputs];
-    if (opts.useSIMD) {
+    if (opts.useSIMD && fn.opts.lanes > 1) {
       res = res.fn(name, fnArgs, 'void', (f, pos, len, perBatch, ...args) => {
         const { u32 } = f.types;
         const lanes = u32.const(fn.opts.lanes);
