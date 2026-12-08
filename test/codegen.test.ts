@@ -9798,6 +9798,84 @@ describe('Review regressions', () => {
       deepStrictEqual(jsInst.inc64(a), wasmInst.inc64(a));
     }
   });
+
+  it('void-block Wasm coalesces block/loop state, hoists tail backedges, and keeps wasmTee sound', () => {
+    const mod = new Module('void_block_coalesce')
+      // 1. Nested block+loop with invariant param `k`, mutated `acc`, and tail backedge
+      .fn('sumLoop', ['u32', 'u32'], 'u32', (f, n, k) => {
+        const { u32 } = f.types;
+        const [acc] = f.doN([u32.const(0), k], n, (i, a, kv) => [u32.add(a, u32.add(i, kv)), kv]);
+        return acc;
+      })
+      // 2. Guarded br_if with wasmTee value also read after skipped branch
+      .fn('teeGuard', ['u32', 'u32'], 'u32', (f, x, cond) => {
+        const { u32 } = f.types;
+        const [out] = f.block([x], (v) => {
+          const shared = u32.add(u32.mul(v, u32.const(3)), u32.const(7));
+          f.brIf(0, cond, u32.add(shared, u32.const(1)));
+          return [u32.add(shared, u32.const(100))];
+        });
+        return out;
+      })
+      // 3. Tail loop backedge where condition reads a state slot overwritten by parallel swap
+      .fn('swapLoop', ['u32', 'u32', 'u32'], ['u32', 'u32'], (f, n, a0, b0) => {
+        const { u32 } = f.types;
+        const [, a, b] = f.block(
+          [n, a0, b0],
+          (rem, a, b) => {
+            const nextRem = u32.sub(rem, u32.const(1));
+            const nextA = b;
+            const nextB = u32.add(a, b);
+            // Condition reads `rem` (overwritten by `nextRem`)
+            f.brIf(0, u32.gt(rem, u32.const(1)), nextRem, nextA, nextB);
+            return [nextRem, nextA, nextB];
+          },
+          true
+        );
+        return [a, b];
+      });
+    const lowered = toMod(mod, {
+      optimize: true,
+      lowerWasm: true,
+      wasmBlockType: false,
+      wasmTee: true,
+    });
+    const sumFn = lowered.wasmMod.functions.find((f) => f.name === 'sumLoop')!;
+    // All block/loop headers are void (no multi-value block types)
+    for (const op of sumFn.instructions!) {
+      if (op.TAG === 'block' || op.TAG === 'loop') deepStrictEqual(op.data, 'void');
+    }
+    // Tail backedge is hoisted (no guard `i32.eqz` / `br 1` inside loop)
+    deepStrictEqual(
+      sumFn.instructions!.some((op) => op.TAG === 'drop'),
+      false
+    );
+    const wasmInst = exec(toWasm(mod));
+    const jsInst = exec(toJs(mod));
+    for (const [n, k] of [
+      [0, 5],
+      [1, 5],
+      [10, 3],
+      [25, 7],
+    ]) {
+      deepStrictEqual(wasmInst.sumLoop(n, k), jsInst.sumLoop(n, k));
+    }
+    for (const [x, cond] of [
+      [5, 0],
+      [5, 1],
+      [12, 0],
+      [12, 1],
+    ]) {
+      deepStrictEqual(wasmInst.teeGuard(x, cond), jsInst.teeGuard(x, cond));
+    }
+    for (const [n, a, b] of [
+      [1, 1, 1],
+      [5, 1, 2],
+      [10, 3, 7],
+    ]) {
+      deepStrictEqual(wasmInst.swapLoop(n, a, b), jsInst.swapLoop(n, a, b));
+    }
+  });
 });
 
 it.runWhen(import.meta.url);

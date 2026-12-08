@@ -111,14 +111,15 @@ describe('Optimizer target tests', () => {
 
   it('public Wasm defaults keep saved block state while JS keeps passthrough', () => {
     const opts = { optimize: false, noRuntime: true } as any;
-    const wasm = toWasm(blockStateChurn(), opts).raw;
-    const wasmSaved = toWasm(blockStateChurn(), { ...opts, optBlockState: false }).raw;
-    const wasmPassthrough = toWasm(blockStateChurn(), { ...opts, optBlockState: true }).raw;
+    const wasmOpts = { ...opts, wasmBlockType: true };
+    const wasm = toWasm(blockStateChurn(), wasmOpts).raw;
+    const wasmSaved = toWasm(blockStateChurn(), { ...wasmOpts, optBlockState: false }).raw;
+    const wasmPassthrough = toWasm(blockStateChurn(), { ...wasmOpts, optBlockState: true }).raw;
     const js = toJs(blockStateChurn(), opts).raw;
     const jsSaved = toJs(blockStateChurn(), { ...opts, optBlockState: false }).raw;
     const jsPassthrough = toJs(blockStateChurn(), { ...opts, optBlockState: true }).raw;
-    // Wasm's saved-state form combines better with scalar64 reducer trees, while JS keeps the
-    // smaller passthrough form. Explicit options must continue to override both defaults.
+    // Multi-value Wasm keeps saved-state form by default while JS keeps passthrough.
+    // Explicit options must continue to override both defaults.
     deepStrictEqual(wasm, wasmSaved);
     throws(() => deepStrictEqual(wasm, wasmPassthrough));
     deepStrictEqual(js, jsPassthrough);
