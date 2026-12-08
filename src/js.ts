@@ -324,7 +324,52 @@ function processInstructions(
   // address -> element index with memarg offset
   const IDX_BYTE = (byte: string, shift: number) =>
     isNumber(byte) ? `${+byte >>> shift}` : `${ARG(byte)} >>> ${shift}`;
-  const IDX = (addr: string, offset: number, shift: number) => IDX_BYTE(OFF(addr, offset), shift);
+  const isBoundedU32 = (expr: string, maxVal: number, minShift: number) => {
+    if (!wrapped(expr)) return false;
+    const body = expr.slice(1, -1);
+    const andIdx = body.indexOf(' & ');
+    if (andIdx > 0) {
+      const lhs = body.slice(0, andIdx);
+      const rhs = body.slice(andIdx + 3);
+      if (
+        isNumber(lhs) &&
+        +lhs >= 0 &&
+        +lhs <= maxVal &&
+        (simpleName(rhs) || wrapped(rhs) || isNumber(rhs))
+      )
+        return true;
+      if (
+        isNumber(rhs) &&
+        +rhs >= 0 &&
+        +rhs <= maxVal &&
+        (simpleName(lhs) || wrapped(lhs) || isNumber(lhs))
+      )
+        return true;
+    }
+    const shrIdx = body.lastIndexOf(' >>> ');
+    if (shrIdx > 0) {
+      const lhs = body.slice(0, shrIdx);
+      const rhs = body.slice(shrIdx + 5);
+      if (isNumber(rhs) && +rhs >= minShift && +rhs <= 31 && (simpleName(lhs) || wrapped(lhs)))
+        return true;
+    }
+    return false;
+  };
+  const IDX = (addr: string, offset: number, shift: number) => {
+    const off = offset >>> 0;
+    const alignMask = (1 << shift) - 1;
+    // Cancel `(x << shift)` with `>>> shift` when x is provably bounded below 2^(32 - shift)
+    // and memarg offset is element-aligned (e.g. table lookups `(255 & (s >>> 8)) << 2` + aligned base).
+    if ((off & alignMask) === 0 && wrapped(addr)) {
+      const body = addr.slice(1, -1);
+      const suffix = ` << ${shift}`;
+      if (body.endsWith(suffix)) {
+        const base = body.slice(0, -suffix.length);
+        if (isBoundedU32(base, 0xffffffff >>> shift, shift)) return ADD(base, `${off >>> shift}`);
+      }
+    }
+    return IDX_BYTE(OFF(addr, offset), shift);
+  };
   const ATOMIC_THROW = `(()=>{throw new Error('unaligned atomic access')})()`;
   const ATOMIC = (addr: string, offset: number, bs: 1 | 2 | 4, expr: (idx: string) => string) => {
     const byte = OFF(addr, offset);

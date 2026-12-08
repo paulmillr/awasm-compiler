@@ -768,6 +768,15 @@ export class ModuleGraph {
                 node.memOps[k].write = g.applyMappingSingle(node.memOps[k].write, mapping, partial);
             }
           }
+          if (
+            node.kind === 'op' &&
+            node.args.every((a) => g.exists(a)) &&
+            (!node.opts?.scope || g.exists(node.opts.scope))
+          ) {
+            const fact = values.infer(this, node);
+            if (fact) node.fact = fact;
+            else delete node.fact;
+          }
         },
         isUsed: (parent, node, idx, flags) => {
           if (isOp(node, 'br', 'br_if')) return true; // never remove branches
@@ -1410,14 +1419,14 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           if (start) ops.push({ TAG });
         }
       };
-      // Availability: simple leaves (consts/locals) and tee re-reads cost nothing to consume —
-      // expandRec turns every non-first tee_cache read into a plain local.get. Only leaves with
-      // unseen tee refs (or computed/load bodies) still carry their producer's work here.
+      // Availability: simple leaves (consts/locals) and bare tee re-reads cost nothing to consume —
+      // expandRec turns every non-first tee_cache read into a plain local.get. A computed or load
+      // expression that merely references a seen tee inside its operands still carries producer work.
       const avail = items.map((i) => {
-        const refs = collectTeeCache(i.instrs);
-        let unseen = false;
-        for (const r of refs) if (!teeSeen.has(r)) unseen = true;
-        return i.score.simple || (refs.size && !unseen) ? 0 : i.weight;
+        const list = Array.isArray(i.instrs) ? i.instrs : [i.instrs];
+        const bareSeenTee =
+          list.length === 1 && list[0]?.TAG === 'local.tee_cache' && teeSeen.has(list[0].idx);
+        return i.score.simple || bareSeenTee ? 0 : i.weight;
       });
       for (const i of items) for (const r of collectTeeCache(i.instrs)) teeSeen.add(r);
       const sorted = items.slice().sort((a, b) => {
@@ -1957,86 +1966,281 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   // console.dir(ops, { depth: null });
   return res;
 }
-// Share temporary storage only when every reference stays in one straight-line region.
-// Parameters, initial reads and values crossing control flow keep separate storage.
-const reuseLocals = (fn: any): void => {
+// Remove writes to locals that are never read anywhere in the function (Wasm target).
+// Deleting dead local.tee keeps the stack value intact; dead local.set becomes drop;
+// pure push+drop pairs (local.get / *.const followed by drop) are also stripped.
+const pruneDeadLocals = (fn: any): void => {
+  if (!fn.instructions) return;
+  let instrs: any[] = fn.instructions;
+  for (let pass = 0; pass < 4; pass++) {
+    const reads = new Map<number, number>();
+    for (const op of instrs) {
+      if (op.TAG === 'local.get') {
+        const id = Number(op.data);
+        reads.set(id, (reads.get(id) || 0) + 1);
+      }
+    }
+    const next: any[] = [];
+    let changed = false;
+    for (let i = 0; i < instrs.length; i++) {
+      const op = instrs[i];
+      if (op.TAG === 'local.tee' && !reads.get(Number(op.data))) {
+        changed = true;
+        continue;
+      }
+      if (op.TAG === 'local.set' && !reads.get(Number(op.data))) {
+        next.push({ TAG: 'drop' });
+        changed = true;
+        continue;
+      }
+      if (
+        op.TAG === 'drop' &&
+        next.length > 0 &&
+        (next[next.length - 1].TAG === 'local.get' || next[next.length - 1].TAG.endsWith('.const'))
+      ) {
+        next.pop();
+        changed = true;
+        continue;
+      }
+      next.push(op);
+    }
+    instrs = next;
+    if (!changed) break;
+  }
+  fn.instructions = instrs;
+};
+// Share temporary local slots using structured-CFG dominance and loop-aware live intervals.
+// Parameters and JS-hoisted block locals stay separate; when a function exceeds 128 locals,
+// hot slots are sorted into the lowest indices so LEB128 local operands stay 1 byte.
+const reuseLocals = (fn: any, lowerWasm = false): void => {
   if (!fn.instructions || !fn.locals) return;
   const base = fn.inputs.length;
   const types: string[] = fn.locals.flatMap((g: any) => Array(Number(g.count)).fill(g.type));
+  if (!types.length) return;
+  const instrs: any[] = fn.instructions;
+  if (!lowerWasm) {
+    // JS backend relies on per-region single-assignment `const` and helper split live sets.
+    const spans = types.map((type, i) => ({
+      type,
+      id: base + i,
+      start: -1,
+      end: -1,
+      region: -1,
+      pinned: false,
+    }));
+    let region = 0;
+    for (let i = 0; i < instrs.length; i++) {
+      const op = instrs[i];
+      for (const id of op.hoist || []) if (id >= base) spans[id - base].pinned = true;
+      if (
+        [
+          'block',
+          'loop',
+          'if',
+          'else',
+          'end',
+          'br',
+          'br_if',
+          'br_table',
+          'return',
+          'unreachable',
+        ].includes(op.TAG)
+      )
+        region++;
+      if (!['local.get', 'local.set', 'local.tee'].includes(op.TAG)) continue;
+      const id = Number(op.data);
+      if (id < base) continue;
+      const span = spans[id - base];
+      if (span.start < 0) {
+        span.start = i;
+        span.region = region;
+        if (op.TAG === 'local.get') span.pinned = true;
+      }
+      span.end = i;
+      if (span.region !== region) span.pinned = true;
+    }
+    const map = Array.from({ length: base }, (_, i) => i),
+      assigned: string[] = [];
+    for (const span of spans)
+      if (span.pinned || span.start < 0) {
+        map[span.id] = base + assigned.length;
+        assigned.push(span.type);
+      }
+    const pools = new Map<string, { id: number; end: number }[]>();
+    for (const span of spans
+      .filter((s) => !s.pinned && s.start >= 0)
+      .sort((a, b) => a.start - b.start)) {
+      const key = `${span.region}:${span.type}`;
+      if (!pools.has(key)) pools.set(key, []);
+      const pool = pools.get(key)!;
+      let slot = pool.find((s) => s.end < span.start);
+      if (!slot) {
+        slot = { id: base + assigned.length, end: span.end };
+        assigned.push(span.type);
+        pool.push(slot);
+      }
+      slot.end = span.end;
+      map[span.id] = slot.id;
+    }
+    if (assigned.length === types.length) return;
+    const groups: { type: string; count: number }[] = [];
+    for (const type of assigned) {
+      if (groups.at(-1)?.type === type) groups.at(-1)!.count++;
+      else groups.push({ type, count: 1 });
+    }
+    fn.instructions = instrs.map((instr: any) => {
+      const op = { ...instr };
+      if (['local.get', 'local.set', 'local.tee'].includes(op.TAG))
+        op.data = BigInt(map[Number(op.data)]);
+      if (op.hoist) op.hoist = op.hoist.map((id: number) => map[id]);
+      return op;
+    });
+    fn.locals = groups;
+    return;
+  }
+  // Wasm target: build structured block tree for exact dominance and loop-aware live intervals.
+  type BlockInfo = { id: number; parent: number; kind: string; start: number; end: number };
+  const blocks: BlockInfo[] = [
+    { id: 0, parent: -1, kind: 'root', start: 0, end: instrs.length - 1 },
+  ];
+  const blockStack: number[] = [0];
+  const instrBlock = new Int32Array(instrs.length);
+  const loops: BlockInfo[] = [];
+  for (let i = 0; i < instrs.length; i++) {
+    const tag = instrs[i].TAG;
+    if (tag === 'block' || tag === 'loop' || tag === 'if') {
+      const parent = blockStack[blockStack.length - 1];
+      const b: BlockInfo = {
+        id: blocks.length,
+        parent,
+        kind: tag,
+        start: i,
+        end: instrs.length - 1,
+      };
+      blocks.push(b);
+      blockStack.push(b.id);
+      instrBlock[i] = b.id;
+    } else if (tag === 'else') {
+      const thenId = blockStack.pop()!;
+      blocks[thenId].end = i - 1;
+      const b: BlockInfo = {
+        id: blocks.length,
+        parent: blocks[thenId].parent,
+        kind: 'else',
+        start: i,
+        end: instrs.length - 1,
+      };
+      blocks.push(b);
+      blockStack.push(b.id);
+      instrBlock[i] = b.id;
+    } else if (tag === 'end') {
+      const cur = blockStack[blockStack.length - 1];
+      instrBlock[i] = cur;
+      if (blockStack.length > 1) {
+        blockStack.pop();
+        blocks[cur].end = i;
+        if (blocks[cur].kind === 'loop') loops.push(blocks[cur]);
+      }
+    } else {
+      instrBlock[i] = blockStack[blockStack.length - 1];
+    }
+  }
+  const isAncestor = (anc: number, node: number) => {
+    for (let cur = node; cur >= 0; cur = blocks[cur].parent) if (cur === anc) return true;
+    return false;
+  };
   const spans = types.map((type, i) => ({
     type,
     id: base + i,
     start: -1,
     end: -1,
-    region: -1,
-    pinned: false,
+    firstBlock: -1,
+    dominatesAll: true,
+    uses: 0,
   }));
-  let region = 0;
-  for (let i = 0; i < fn.instructions.length; i++) {
-    const op = fn.instructions[i];
-    for (const id of op.hoist || []) if (id >= base) spans[id - base].pinned = true;
-    if (
-      [
-        'block',
-        'loop',
-        'if',
-        'else',
-        'end',
-        'br',
-        'br_if',
-        'br_table',
-        'return',
-        'unreachable',
-      ].includes(op.TAG)
-    )
-      region++;
-    if (!['local.get', 'local.set', 'local.tee'].includes(op.TAG)) continue;
+  for (let i = 0; i < instrs.length; i++) {
+    const op = instrs[i];
+    if (op.TAG !== 'local.get' && op.TAG !== 'local.set' && op.TAG !== 'local.tee') continue;
     const id = Number(op.data);
-    if (id < base) continue;
+    if (id < base || id - base >= spans.length) continue;
     const span = spans[id - base];
+    const blk = instrBlock[i];
+    span.uses++;
     if (span.start < 0) {
       span.start = i;
-      span.region = region;
-      if (op.TAG === 'local.get') span.pinned = true;
+      span.firstBlock = blk;
+      if (op.TAG === 'local.get') span.dominatesAll = false;
+    } else if (span.dominatesAll && !isAncestor(span.firstBlock, blk)) {
+      span.dominatesAll = false;
     }
     span.end = i;
-    if (span.region !== region) span.pinned = true;
   }
-  const map = Array.from({ length: base }, (_, i) => i),
-    assigned: string[] = [];
-  for (const span of spans)
-    if (span.pinned || span.start < 0) {
-      map[span.id] = base + assigned.length;
-      assigned.push(span.type);
+  // Extend non-dominating intervals to function entry and loop-crossing intervals over full loops.
+  loops.sort((a, b) => a.end - a.start - (b.end - b.start));
+  for (const span of spans) {
+    if (span.start < 0) continue;
+    if (!span.dominatesAll) span.start = 0;
+    for (const lp of loops) {
+      if (span.end < lp.start || span.start > lp.end) continue;
+      if (span.start < lp.start || span.end > lp.end) {
+        if (span.start < lp.start && span.end < lp.end) span.end = lp.end;
+        if (span.start > lp.start && span.end > lp.end) span.start = lp.start;
+      }
     }
-  const pools = new Map<string, { id: number; end: number }[]>();
+  }
+  const map = Array.from({ length: base }, (_, i) => i);
+  const assigned: string[] = [];
+  const slotUses: number[] = [];
+  const pools = new Map<string, { slot: number; end: number }[]>();
+  for (const span of spans) if (span.start < 0) map[span.id] = -1;
   for (const span of spans
-    .filter((s) => !s.pinned && s.start >= 0)
-    .sort((a, b) => a.start - b.start)) {
-    const key = `${span.region}:${span.type}`;
-    if (!pools.has(key)) pools.set(key, []);
-    const pool = pools.get(key)!;
-    let slot = pool.find((s) => s.end < span.start);
-    if (!slot) {
-      slot = { id: base + assigned.length, end: span.end };
+    .filter((s) => s.start >= 0)
+    .sort((a, b) => a.start - b.start || a.id - b.id)) {
+    let pool = pools.get(span.type);
+    if (!pool) pools.set(span.type, (pool = []));
+    let chosen = pool.find((s) => s.end < span.start);
+    if (!chosen) {
+      chosen = { slot: assigned.length, end: span.end };
       assigned.push(span.type);
-      pool.push(slot);
+      slotUses.push(0);
+      pool.push(chosen);
     }
-    slot.end = span.end;
-    map[span.id] = slot.id;
+    chosen.end = span.end;
+    slotUses[chosen.slot] += span.uses;
+    map[span.id] = base + chosen.slot;
   }
-  if (assigned.length === types.length) return;
+  // When local indices exceed 1-byte LEB128 (<128), put the most frequently referenced
+  // locals in the lowest indices to save 1 byte per access and improve gzip compression.
+  let finalAssigned = assigned;
+  if (base + assigned.length > 128) {
+    const order = assigned.map((_, i) => i).sort((a, b) => slotUses[b] - slotUses[a] || a - b);
+    const slotRemap = new Array<number>(assigned.length);
+    finalAssigned = new Array<string>(assigned.length);
+    for (let newSlot = 0; newSlot < order.length; newSlot++) {
+      const oldSlot = order[newSlot];
+      slotRemap[oldSlot] = newSlot;
+      finalAssigned[newSlot] = assigned[oldSlot];
+    }
+    for (let id = base; id < map.length; id++) {
+      if (map[id] >= base) map[id] = base + slotRemap[map[id] - base];
+    }
+  }
+  const unchanged =
+    finalAssigned.length === types.length &&
+    finalAssigned.every((t, i) => t === types[i]) &&
+    map.every((m, id) => m === id);
+  if (unchanged) return;
   const groups: { type: string; count: number }[] = [];
-  for (const type of assigned) {
+  for (const type of finalAssigned) {
     if (groups.at(-1)?.type === type) groups.at(-1)!.count++;
     else groups.push({ type, count: 1 });
   }
-  fn.instructions = fn.instructions.map((instr: any) => {
+  fn.instructions = instrs.map((instr: any) => {
     // Positions can share an instruction object; never remap the same object twice.
     const op = { ...instr };
-    if (['local.get', 'local.set', 'local.tee'].includes(op.TAG))
+    if (op.TAG === 'local.get' || op.TAG === 'local.set' || op.TAG === 'local.tee')
       op.data = BigInt(map[Number(op.data)]);
-    if (op.hoist) op.hoist = op.hoist.map((id: number) => map[id]);
+    if (op.hoist) op.hoist = op.hoist.map((id: number) => map[id]).filter((id: number) => id >= 0);
     return op;
   });
   fn.locals = groups;
@@ -2342,8 +2546,9 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
   fns.push(...moduleNode.toInstrs(opts));
   // A few lowering paths can leave final store/copy shapes after per-function emission; sweep once here too.
   for (const fn of fns) if (fn.instructions) fn.instructions = peepholeInstrs(fn.instructions);
+  if (opts.lowerWasm && opts.optimize) for (const fn of fns) pruneDeadLocals(fn);
   // Always sort functions, so there are minimal changes in generated code
-  for (const fn of fns) reuseLocals(fn);
+  for (const fn of fns) reuseLocals(fn, !!opts.lowerWasm);
   fns.sort((a, b) => a.name.localeCompare(b.name));
   // Read once because CompilerOpts may be supplied through a getter or Proxy.
   const opNgrams = opts.opNgrams;
