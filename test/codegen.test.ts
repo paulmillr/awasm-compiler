@@ -638,7 +638,7 @@ describe('Codegen', () => {
             const wasmType = name.endsWith('64') ? 'i64' : 'i32';
             return {
               name,
-              seq: ['local.get', `${wasmType}.const(-1)`, `${wasmType}.xor`, 'local.tee', 'end'],
+              seq: ['local.get', `${wasmType}.const(-1)`, `${wasmType}.xor`, 'end'],
             };
           })
         )
@@ -746,7 +746,6 @@ describe('Codegen', () => {
                 `${wasmType}.const(-1)`,
                 `${wasmType}.xor`,
                 `${wasmType}.and`,
-                'local.tee',
                 'end',
               ],
             };
@@ -930,7 +929,6 @@ describe('Codegen', () => {
         { TAG: 'local.get', data: 1n },
         { TAG: 'local.get', data: 0n },
         { TAG: 'select' },
-        { TAG: 'local.tee', data: 2n },
         { TAG: 'end' },
       ]);
     });
@@ -1411,7 +1409,6 @@ describe('Codegen', () => {
           TAG: 'i32.load8_u',
           data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
         },
-        { TAG: 'local.tee', data: 1n },
         { TAG: 'end' },
       ]);
       deepStrictEqual(fns.safeBlock, [
@@ -1427,7 +1424,6 @@ describe('Codegen', () => {
           TAG: 'i32.load8_u',
           data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
         },
-        { TAG: 'local.tee', data: 2n },
         { TAG: 'local.set', data: 1n },
         { TAG: 'end' },
         { TAG: 'local.get', data: 1n },
@@ -1443,7 +1439,6 @@ describe('Codegen', () => {
           TAG: 'i32.load8_u',
           data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
         },
-        { TAG: 'local.tee', data: 1n },
         { TAG: 'end' },
       ]);
       deepStrictEqual(fns.unsafe, [
@@ -1454,7 +1449,6 @@ describe('Codegen', () => {
           TAG: 'i32.load8_u',
           data: { align: 0, offset: 0, swapEndianness: undefined, trustedAlign: true },
         },
-        { TAG: 'local.tee', data: 1n },
         { TAG: 'end' },
       ]);
       deepStrictEqual(fns.unsafeMul, [
@@ -1467,7 +1461,6 @@ describe('Codegen', () => {
           TAG: 'i32.load8_u',
           data: { align: 0, offset: 0, swapEndianness: undefined, trustedAlign: true },
         },
-        { TAG: 'local.tee', data: 1n },
         { TAG: 'end' },
       ]);
     });
@@ -1479,7 +1472,7 @@ describe('Codegen', () => {
       const jsReport = opReport();
       toWasm(mod, { opNgrams: wasmReport } as any);
       toJs(mod, { opNgrams: jsReport } as any);
-      deepStrictEqual(wasmReport.ops, { 'local.get': 1, call: 1, 'local.tee': 1, end: 1 });
+      deepStrictEqual(wasmReport.ops, { 'local.get': 1, call: 1, end: 1 });
       deepStrictEqual(jsReport.ops, { 'local.get': 1, call: 1, 'local.tee': 1, end: 1 });
       deepStrictEqual(exec(toJs(mod), { custom: { inc: (x: number) => x + 1 } }).run(41), 42);
     });
@@ -9671,6 +9664,139 @@ describe('Review regressions', () => {
     // Multi-use scalar load remains valid for both scalar return and splat
     deepStrictEqual(inst.multiUse(1) >>> 0, 0x55667789);
     deepStrictEqual(utils.u32(inst.segments.out32), new Uint32Array(4).fill(0x55667788));
+  });
+
+  it('folds scaled table-lookup offsets in both Wasm and JS', () => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) table[i] = (i * 0x01010101) ^ 0x5a5a5a5a;
+    const mod = new Module('table_offset')
+      .mem('padSmall', array('u8', {}, 64))
+      .mem('small', array('u32', {}, 256), new Uint8Array(table.buffer))
+      .mem('padBig', array('u8', {}, 65408))
+      .mem('T0', array('u32', {}, 256), new Uint8Array(table.buffer))
+      .fn('lookupSmall', ['u32'], 'u32', (f, s) => {
+        const { u32 } = f.types;
+        return f.memory.small[u32.and(u32.shr(s, 8), u32.const(255))].get();
+      })
+      .fn('lookup', ['u32'], 'u32', (f, s) => {
+        const { u32 } = f.types;
+        return f.memory.T0[u32.and(u32.shr(s, 8), u32.const(255))].get();
+      })
+      .fn('lookupTop', ['u32'], 'u32', (f, s) => {
+        const { u32 } = f.types;
+        return f.memory.T0[u32.shr(s, 24)].get();
+      })
+      .fn('lookupConst', [], 'u32', (f) => f.memory.T0[0].get());
+    const lowered = toMod(mod, { optimize: true, lowerWasm: true });
+    // Small (<=127) dynamic offset folds in Wasm; large (>127) dynamic offset stays unfolded to
+    // avoid x86-64 [base+idx+disp32] AGU penalty; static offset always folds.
+    const smallFn = lowered.wasmMod.functions.find((f) => f.name === 'lookupSmall')!;
+    deepStrictEqual(smallFn.instructions!.find((i) => i.TAG === 'i32.load')!.data.offset, 64);
+    deepStrictEqual(
+      smallFn.instructions!.some((i) => i.TAG === 'i32.add'),
+      false
+    );
+    deepStrictEqual(
+      smallFn.instructions!.some((i) => i.TAG === 'local.tee'),
+      false
+    );
+    deepStrictEqual(smallFn.locals, []);
+    const bigFn = lowered.wasmMod.functions.find((f) => f.name === 'lookup')!;
+    deepStrictEqual(bigFn.instructions!.find((i) => i.TAG === 'i32.load')!.data.offset, 0);
+    const constFn = lowered.wasmMod.functions.find((f) => f.name === 'lookupConst')!;
+    const bigOff = lowered.memory.T0.pos;
+    deepStrictEqual(constFn.instructions!.find((i) => i.TAG === 'i32.load')!.data.offset, bigOff);
+    const jsSrc = toJs(mod).modFn;
+    deepStrictEqual(jsSrc.includes(`memory_i32[(255 & (v0 >>> 8)) + ${bigOff >>> 2}]`), true);
+    deepStrictEqual(jsSrc.includes(`memory_i32[(v0 >>> 24) + ${bigOff >>> 2}]`), true);
+    const wasmInst = exec(toWasm(mod));
+    const jsInst = exec(toJs(mod));
+    for (const x of [0, 0x12345678, 0xffeeddcc, 0x00ab0000]) {
+      deepStrictEqual(wasmInst.lookupSmall(x) >>> 0, table[(x >>> 8) & 255]);
+      deepStrictEqual(jsInst.lookupSmall(x) >>> 0, table[(x >>> 8) & 255]);
+      deepStrictEqual(wasmInst.lookup(x) >>> 0, table[(x >>> 8) & 255]);
+      deepStrictEqual(jsInst.lookup(x) >>> 0, table[(x >>> 8) & 255]);
+      deepStrictEqual(wasmInst.lookupTop(x) >>> 0, table[x >>> 24]);
+      deepStrictEqual(jsInst.lookupTop(x) >>> 0, table[x >>> 24]);
+    }
+    deepStrictEqual(wasmInst.lookupConst() >>> 0, table[0]);
+    deepStrictEqual(jsInst.lookupConst() >>> 0, table[0]);
+  });
+
+  it('reuseLocals shares slots across disjoint blocks and sorts hot locals below 128', () => {
+    // Disjoint if/else and sequential blocks should share a single local slot, while loop-carried
+    // and cross-loop locals stay distinct.
+    const fn: any = {
+      name: 'run',
+      export: true,
+      inputs: ['i32'],
+      outputs: ['i32'],
+      locals: [{ type: 'i32', count: 140 }],
+      instructions: [
+        // Warm local 135 inside a loop so frequency-sorting moves it below 128
+        { TAG: 'i32.const', data: 0n },
+        { TAG: 'local.set', data: 135n },
+        // Keep 130 distinct live locals spanning past the loop so total > 128
+        ...Array.from({ length: 130 }, (_, k) => [
+          { TAG: 'i32.const', data: BigInt(k + 1) },
+          { TAG: 'local.set', data: BigInt(k + 1) },
+        ]).flat(),
+        { TAG: 'loop', data: 'void' },
+        { TAG: 'local.get', data: 135n },
+        { TAG: 'i32.const', data: 1n },
+        { TAG: 'i32.add' },
+        { TAG: 'local.set', data: 135n },
+        { TAG: 'local.get', data: 135n },
+        { TAG: 'local.get', data: 0n },
+        { TAG: 'i32.lt_u' },
+        { TAG: 'br_if', data: 0n },
+        { TAG: 'end' },
+        // Read all 130 locals so they remain simultaneously live across the loop
+        { TAG: 'local.get', data: 135n },
+        ...Array.from({ length: 130 }, (_, k) => [
+          { TAG: 'local.get', data: BigInt(k + 1) },
+          { TAG: 'i32.add' },
+        ]).flat(),
+        { TAG: 'end' },
+      ],
+    };
+    const orig = structuredClone(fn);
+    __TEST.reuseLocals(fn, true);
+    // 9 dead locals (131..134, 136..140) dropped -> 131 locals remain
+    const count = fn.locals.reduce((a: number, g: any) => a + g.count, 0);
+    deepStrictEqual(count, 131);
+    // The loop counter (previously local 135, 4 accesses) must be promoted to local 1 (< 128)
+    deepStrictEqual(fn.instructions[1], { TAG: 'local.set', data: 1n });
+    const run = (f: any) =>
+      (
+        new WebAssembly.Instance(
+          new WebAssembly.Module(
+            wasm.createWasm({ name: 'recolor', memory: { size: 0 }, functions: [f] })
+          )
+        ).exports.run as Function
+      )(7);
+    deepStrictEqual(run(fn), run(orig));
+  });
+
+  it('lowerWideInt uses unsigned lt for 64-bit addition carry', () => {
+    const mod = new Module('u64_carry')
+      .fn('add64', ['u64', 'u64'], 'u64', (f, a, b) => f.types.u64.add(a, b))
+      .fn('inc64', ['u64'], 'u64', (f, a) => f.types.u64.add(a, f.types.u64.const(1n)));
+    const jsSrc = toJs(mod).modFn;
+    // Must not emit the old 6-op bitwise carry formula
+    deepStrictEqual(jsSrc.includes('>>> 31'), false);
+    const wasmInst = exec(toWasm(mod));
+    const jsInst = exec(toJs(mod));
+    for (const [a, b] of [
+      [0n, 0n],
+      [0xffffffffn, 1n],
+      [0xffffffffn, 0xffffffffn],
+      [0x12345678ffffffffn, 0x0000000100000001n],
+      [0xffffffffffffffffn, 1n],
+    ]) {
+      deepStrictEqual(jsInst.add64(a, b), wasmInst.add64(a, b));
+      deepStrictEqual(jsInst.inc64(a), wasmInst.inc64(a));
+    }
   });
 });
 

@@ -22,7 +22,7 @@ type GraphNode = {
   args?: string[];
   opts?: Record<string, any>;
 };
-type Graph = { ops: { get(idx: string): GraphNode } };
+type Graph = { ops: { get(idx: string): GraphNode; exists?(idx: string): boolean } };
 type Ranges = (Range | undefined)[];
 type RangeOp = (type: TypeName, args: Ranges) => Range | undefined;
 
@@ -72,7 +72,26 @@ const rangeFromBits = (type: TypeName, b: Bits): Range | undefined => {
   const unknown = mask & ~b.known;
   return { min: one, max: one | unknown };
 };
+const bitsFromRange = (type: TypeName, r?: Range): Bits | undefined => {
+  if (!r || r.min < _0n || types.SignedType.has(type)) return;
+  let top = r.max;
+  let mask = _0n;
+  while (top > _0n) {
+    mask = (mask << _1n) | _1n;
+    top >>= _1n;
+  }
+  const known = full(type) & ~mask;
+  return known ? { known, value: _0n } : undefined;
+};
+const intersectRange = (a?: Range, b?: Range): Range | undefined => {
+  if (!a) return b;
+  if (!b) return a;
+  const min = a.min > b.min ? a.min : b.min;
+  const max = a.max < b.max ? a.max : b.max;
+  return min <= max ? { min, max } : a;
+};
 const opNode = (fn: Graph, idx: string): Op | undefined => {
+  if (fn.ops.exists && !fn.ops.exists(idx)) return;
   const node = fn.ops.get(idx);
   return node.kind === 'op' ? (node as Op) : undefined;
 };
@@ -230,7 +249,7 @@ export const infer = (fn: Graph, node: Op): Fact | undefined => {
   if (node.op === 'const') return exact(type, node.opts.value);
   if (node.op === 'arg') {
     const scope = node.opts.scope;
-    if (typeof scope === 'string') {
+    if (typeof scope === 'string' && (!fn.ops.exists || fn.ops.exists(scope))) {
       const parent = fn.ops.get(scope);
       // Block entry args are aliases for the fixed input values; loop args are updated by backedges.
       if (parent.kind === 'block' && parent.args)
@@ -245,10 +264,16 @@ export const infer = (fn: Graph, node: Op): Fact | undefined => {
     type,
     node.args.map((idx) => get(fn, idx)?.range)
   );
-  if (range) return { range };
+  if (range) {
+    const rb = bitsFromRange(type, range);
+    return rb ? { bits: rb, range } : { range };
+  }
   const signed = signExtend(fn, type, node);
   if (signed) return { range: signedRange(type, signed.shift) };
-  const args = node.args.map((idx) => get(fn, idx)?.bits);
+  const args = node.args.map((idx) => {
+    const f = get(fn, idx);
+    return f?.bits || bitsFromRange(type, f?.range);
+  });
   if (node.op === 'and' || node.op === 'or' || node.op === 'xor')
     return bitwise(type, node.op, args);
   if (node.op === 'not' && args[0]) return bits(type, args[0].known, ~args[0].value);
@@ -258,7 +283,21 @@ export const infer = (fn: Graph, node: Op): Fact | undefined => {
     if (n !== undefined && (shifting || args[0])) {
       const a = args[0] || { known: _0n, value: _0n };
       const out = shifting ? shift(type, a, n, node.op) : rotate(type, a, n, node.op === 'rotl');
-      return bits(type, out.known, out.value);
+      const res = bits(type, out.known, out.value);
+      if (shifting && !types.SignedType.has(type)) {
+        const srcRange = get(fn, node.args[0])?.range;
+        if (srcRange && srcRange.min >= _0n) {
+          const s = n & (BigInt(width(type)) - _1n);
+          const shiftedRange =
+            node.op === 'shr'
+              ? { min: srcRange.min >> s, max: srcRange.max >> s }
+              : srcRange.max << s <= full(type)
+                ? { min: srcRange.min << s, max: srcRange.max << s }
+                : undefined;
+          if (shiftedRange) res.range = intersectRange(res.range, shiftedRange);
+        }
+      }
+      return res;
     }
   }
   if (node.op === 'select') {

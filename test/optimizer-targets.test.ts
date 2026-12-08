@@ -1140,7 +1140,7 @@ describe('Optimizer target tests', () => {
       instructions(
         'local.get 0|local.get 1|i32.mul|i32.const 6|i32.shl',
         'local.get 2|i32.const 6|i32.shl|local.get 3|i32.const 192',
-        'i32.add|i32.add|i32.add|local.tee 4|end'
+        'i32.add|i32.add|i32.add|end'
       )
     );
   });

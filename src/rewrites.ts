@@ -953,6 +953,18 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
     };
 
     const carryFromAdd = (a: FnOp, b: FnOp, sum: FnOp): FnOp => {
+      // Unsigned addition overflows iff (a + b) mod 2^W < a (or < b).
+      // Prefer a constant operand so the non-constant input dies immediately and `sum < 1` folds to `eqz`.
+      const bNode = fn.ops.get(b.idx);
+      const cmpArg = bNode.kind === 'op' && bNode.op === 'const' ? b : a;
+      if (wordBits === 32) {
+        const carry = opU('lt', [sum, cmpArg]);
+        return LT === 'u32' ? carry : fn.op(LT, 'cast', [carry], { from: 'u32' });
+      }
+      if (wordBits === 64) {
+        const carry = opU('lt', [sum, cmpArg]);
+        return markWide(fn.op(LT, 'extend_i32_u', [carry]));
+      }
       const a_and_b = opLT('and', [a, b]);
       const a_or_b = opLT('or', [a, b]);
       const not_sum = opLT('xor', [sum, neg1]);
@@ -1928,16 +1940,21 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
       baseArgs.push(arg);
     }
     const limit = fullMask('u32');
-    if (!hasConst || offset > limit || max + offset > limit) return;
+    // On Wasm, folding large (>127) offsets onto dynamic addresses emits 3-operand
+    // [base + index + disp32] loads that regress tight table-lookup loops (AES -7% on x86-64 V8).
+    // Keep small disp8 (<=127) offsets on dynamic addresses, and full 32-bit offsets for static
+    // addresses and JS (where aligned TypedArray index folding is a large pure win).
+    const maxOffset = opts.lowerWasm && baseArgs.length > 0 ? BigInt(127) : limit;
+    if (!hasConst || offset > maxOffset || max + offset > limit) return;
     const base =
       baseArgs.length === 0
         ? fn.types.u32.const(0)
         : baseArgs.length === 1
           ? baseArgs[0]
           : fn.op('u32', 'add', baseArgs);
-    const opts = { ...node.opts, offset: Number(offset) };
-    if (node.op === 'load') return fn.op(node.type, 'load', [base], opts);
-    return fn.op(node.type, 'store', [base, args[1]], opts);
+    const nodeOpts = { ...node.opts, offset: Number(offset) };
+    if (node.op === 'load') return fn.op(node.type, 'load', [base], nodeOpts);
+    return fn.op(node.type, 'store', [base, args[1]], nodeOpts);
   };
   const isPow2 = (n: bigint): boolean => n > _0n && (n & (n - _1n)) === _0n;
   const ctzBig = (n: bigint) => {
@@ -2259,6 +2276,7 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
         if (c !== undefined) {
           const A = () => {
             if (!isOp(node)) throw new Error('unreachable');
+            if (argsVar.length === 1) return argsVar[0];
             return fn.op(node.type, node.op, [...argsVar]);
           };
           // a^0 = a, a | 0 = a, a + 0 = a
