@@ -35,7 +35,7 @@ type FCInstruction =
   | Tagged<`${'i32' | 'i64'}.trunc_sat_${'f32' | 'f64'}_${'s' | 'u'}`, undefined>
   | { TAG: 'memory.init'; data: { segment: bigint; mem: bigint } }
   | Tagged<'memory.copy' | 'table.copy', { dst: bigint; src: bigint }>
-  | { TAG: 'table.init'; data: { table: bigint; elem: bigint } }
+  | { TAG: 'table.init'; data: { elem: bigint; table: bigint } }
   | Tagged<
       'memory.drop' | 'memory.fill' | 'table.drop' | 'table.grow' | 'table.size' | 'table.fill',
       bigint
@@ -677,7 +677,7 @@ call_indirect order is typeidx then tableidx (old toolchains used a reserved 0x0
         'memory.copy': [10, P.struct({ dst: idx, src: idx })], // 0x00 0x00
         'memory.fill': [11, idx], // 0x00
         // tables
-        'table.init': [12, P.struct({ table: idx, elem: idx })],
+        'table.init': [12, P.struct({ elem: idx, table: idx })],
         'table.drop': [13, idx],
         'table.copy': [14, P.struct({ dst: idx, src: idx })],
         'table.grow': [15, idx],
@@ -749,7 +749,7 @@ type WasmSections = {
   memory: TagEntry<5, typeof memorySection>;
   global: TagEntry<6, typeof stubSection>;
   exports: TagEntry<7, typeof exportSection>;
-  start: TagEntry<8, typeof idx>;
+  start: TagEntry<8, P.CoderType<bigint>>;
   element: TagEntry<9, typeof stubSection>;
   code: TagEntry<10, typeof codeSection>;
   data: TagEntry<11, typeof dataSection>;
@@ -763,7 +763,7 @@ const wasmSections: WasmSections = /* @__PURE__ */ (() => ({
   memory: tagEntry(5, memorySection),
   global: tagEntry(6, stubSection),
   exports: tagEntry(7, exportSection),
-  start: tagEntry(8, idx), // [Function Index (varuint32)]
+  start: tagEntry(8, P.prefix(LEB128, idx)), // [Function Index (varuint32)]
   element: tagEntry(9, stubSection), // [Count (varuint32)] [Element Entries (sequence)]
   code: tagEntry(10, codeSection),
   data: tagEntry(11, dataSection),
@@ -872,7 +872,8 @@ export function wasmMemoryOpts(mod: WasmModule): WasmMemoryOpts {
     opts.flags.maximum = true;
     opts.maximum = toPages(modMemory.maximum);
   }
-  if (opts.flags.shared && !opts.maximum) throw new Error('shared memory without maximum limit');
+  if (opts.flags.shared && opts.maximum === undefined)
+    throw new Error('shared memory without maximum limit');
   if (opts.maximum !== undefined && opts.initial > opts.maximum)
     throw new Error(
       `memory initial pages ${opts.initial} greater than maximum pages ${opts.maximum}`
@@ -964,7 +965,13 @@ export function createWasm(mod: WasmModule): TRet<Uint8Array> {
           if (i.TAG.startsWith(t)) return { TAG: 'SIMD', data: i };
         }
         if (i.TAG.includes('atomic.')) return { TAG: 'THREADS', data: i };
-        if (i.TAG.startsWith('memory') && !['memory.size', 'memory.grow'].includes(i.TAG))
+        if (
+          i.TAG.includes('.trunc_sat_') ||
+          (i.TAG.startsWith('memory.') && !['memory.size', 'memory.grow'].includes(i.TAG)) ||
+          ['table.init', 'table.drop', 'table.copy', 'table.grow', 'table.size', 'table.fill'].includes(
+            i.TAG
+          )
+        )
           return { TAG: 'FC', data: i };
         if (['loop', 'block', 'if'].includes(i.TAG)) {
           // NOTE: there is no inputs on block/loop!
@@ -1011,7 +1018,7 @@ export function createWasm(mod: WasmModule): TRet<Uint8Array> {
         TAG: 'active',
         data: {
           offset: [
-            { TAG: 'i32.const', data: BigInt(seg.offset) } as any,
+            { TAG: 'i32.const', data: BigInt.asIntN(32, BigInt(seg.offset)) } as any,
             { TAG: 'end', data: undefined },
           ],
           bytes: seg.bytes as TRet<Uint8Array>,

@@ -102,7 +102,8 @@ function getTypes(mod: any) {
           }
           const fn = mod[`${aType}_from_${bType}`];
           let args = Array.isArray(value) ? value : [value];
-          if (Width64.has(bType)) args = args.map((i) => [i.r0, i.r1]).flat() as any;
+          if (Width64.has(bType) && IntType.has(bType))
+            args = args.map((i) => [i.r0, i.r1]).flat() as any;
           let res = fn(...args);
           if (Width64.has(aType)) return [res];
           if (typeof res === 'number') return [res];
@@ -114,13 +115,17 @@ function getTypes(mod: any) {
         if (!types.SIMDType.has(bTypeVec)) continue;
         if (aType === bType) {
           addConvert(aType, bTypeVec, noop);
-          addConvert(bTypeVec, aType, (x: any) => [new Array(lanes).fill(x)]);
+          addConvert(bTypeVec, aType, (x: any) => [
+            Array.isArray(x) ? x.slice() : new Array(lanes).fill(x),
+          ]);
         } else {
           addConvert(aType, bTypeVec, (x: number[]) =>
             x.map((i) => convert[aType][bType](i)).flat()
           );
           addConvert(bTypeVec, aType, (x: any) => [
-            new Array(lanes).fill(convert[bType][aType](x)[0]),
+            Array.isArray(x)
+              ? x.map((v) => convert[bType][aType](v)[0])
+              : new Array(lanes).fill(convert[bType][aType](x)[0]),
           ]);
         }
       }
@@ -291,7 +296,13 @@ function getTypes(mod: any) {
       const maskVecType = types.maskType(vTypeName);
       const maskLaneType = types.ScalarOf(maskVecType);
       const maskIs64 = Width64.has(maskLaneType);
-      const MASK_TRUE = maskIs64 ? { r0: 0xffff_ffff, r1: 0xffff_ffff } : 0xffffffff;
+      const MASK_TRUE = maskIs64
+        ? { r0: 0xffff_ffff, r1: 0xffff_ffff }
+        : types.Width8.has(maskLaneType)
+          ? 0xff
+          : types.Width16.has(maskLaneType)
+            ? 0xffff
+            : 0xffffffff;
       const MASK_FALSE = maskIs64 ? { r0: 0, r1: 0 } : 0;
       const checkLane = (lane: number) => types.SIMDUtils.checkLane(lanes, lane);
       for (const op of opsForType(vTypeName)) {
@@ -336,19 +347,38 @@ function getTypes(mod: any) {
           res[op] = (A: number[], B: number[]) => A.map((i, j) => curOp(i, B[j]));
         else if (types.ops1Arg.has(op)) res[op] = (A: number[]) => A.map(curOp);
       }
-      let select = (cond: number, a: number, b: number) => {
-        // simd masks
-        if (Array.isArray(cond)) return cond.map((i, j) => (i ? (a as any)[j] : (b as any)[j]));
-        return cond ? a : b;
+      const encodeMask = (mask: any[]) => {
+        const out = new Uint8Array(lanes * laneSize);
+        const view = createView(out);
+        for (let i = 0; i < lanes; i++) {
+          const m = mask[i];
+          const pos = i * laneSize;
+          if (laneSize === 1) view.setUint8(pos, m & 0xff);
+          else if (laneSize === 2) view.setUint16(pos, m & 0xffff, true);
+          else if (laneSize === 4) view.setUint32(pos, m >>> 0, true);
+          else if (laneSize === 8) {
+            if (typeof m === 'object' && m !== null) {
+              view.setUint32(pos, m.r0 >>> 0, true);
+              view.setUint32(pos + 4, m.r1 >>> 0, true);
+            } else {
+              const b = BigInt(m);
+              view.setUint32(pos, Number(BigInt.asUintN(32, b)), true);
+              view.setUint32(pos + 4, Number(BigInt.asUintN(32, b >> _32n)), true);
+            }
+          }
+        }
+        return out;
       };
-      if (maskIs64) {
-        select = (cond: number, a: number, b: number) => {
-          // simd masks
-          if (Array.isArray(cond))
-            return cond.map((i, j) => (i.r0 || i.r1 ? (a as any)[j] : (b as any)[j]));
-          return cond ? a : b;
-        };
-      }
+      const select = (cond: any, a: any, b: any) => {
+        // simd masks: match Wasm v128.bitselect bitwise semantics
+        if (!Array.isArray(cond)) return cond ? a : b;
+        const ab = encodeVals(a as any);
+        const bb = encodeVals(b as any);
+        const mb = encodeMask(cond);
+        const out = new Uint8Array(ab.length);
+        for (let i = 0; i < out.length; i++) out[i] = (ab[i] & mb[i]) | (bb[i] & ~mb[i]);
+        return decodeVals(out);
+      };
       const virt: Record<string, number> = {};
       const minLanes = types.lanesOf(types.minSimdType(typeName));
       if (minLanes < lanes) virt.pairCount = lanes / minLanes;
@@ -413,7 +443,7 @@ function getTypes(mod: any) {
         swizzle: (lhs: any[], mask: any[]) => {
           // Byte-level swizzle with per-16B chunk semantics, matching i8x16.swizzle.
           const bytes = encodeVals(lhs as any);
-          const maskBytes = types.TypeCoders.u8x16.encode(mask as any);
+          const maskBytes = encodeVals(mask as any);
           const out = new Uint8Array(bytes.length);
           for (let i = 0; i < out.length; i++) {
             const m = maskBytes[i % 16];
@@ -494,6 +524,9 @@ function memOps(
             ? view.getInt32(hPos, !swapEndianess)
             : view.getUint32(hPos, !swapEndianess);
         return { r0: l, r1: h };
+      }
+      if ((type === 'i64' || type === 'u64') && opts.size !== undefined) {
+        return { r0: (res as number) >>> 0, r1: isSigned && (res as number) < 0 ? -1 : 0 };
       }
       return res;
     }
@@ -618,6 +651,7 @@ function memOps(
       type,
       region.opts.swapEndianness
     );
+    const T = (f.types as any)[type];
     const old = cell.load();
     if (op === 'load') return old;
     if (op === 'store') return void cell.store(args[0]);
@@ -626,15 +660,19 @@ function memOps(
       return old;
     }
     if (op === 'cmpxchg') {
-      if (old === args[0]) cell.store(args[1]);
+      const expected =
+        width === undefined
+          ? args[0]
+          : T.and(args[0], T.const(width === 1 ? 0xff : width === 2 ? 0xffff : 0xffff_ffff));
+      if (T.eq(old, expected)) cell.store(args[1]);
       return old;
     }
     let next;
-    if (op === 'add') next = old + args[0];
-    else if (op === 'sub') next = old - args[0];
-    else if (op === 'and') next = old & args[0];
-    else if (op === 'or') next = old | args[0];
-    else if (op === 'xor') next = old ^ args[0];
+    if (op === 'add') next = T.add(old, args[0]);
+    else if (op === 'sub') next = T.sub(old, args[0]);
+    else if (op === 'and') next = T.and(old, args[0]);
+    else if (op === 'or') next = T.or(old, args[0]);
+    else if (op === 'xor') next = T.xor(old, args[0]);
     else throw new Error('runtime atomic op is not implemented: ' + op);
     cell.store(next);
     return old;
@@ -863,17 +901,18 @@ function genScope(typeMod: any, _mod: Module, memoryExport: TArg<Uint8Array>, se
     if (typeof d === 'number') return d;
     if (!label) return d;
     if (d === `${label}.loop.body`) return 0;
+    if (d === `${label}.loop`) return 1;
     if (d === `${label}`) return 2;
     return d;
   };
   const handleLoopBr = <State extends any[]>(
     e: any,
     label: string | undefined
-  ): { kind: 0 | 2; state: State } => {
+  ): { kind: 0 | 1 | 2; state: State } => {
     if (!isBr(e)) throw e;
     const d0 = mapBr(e.depth, label);
     if (typeof d0 === 'string') throw e; // label not ours
-    if (d0 === 0 || d0 === 2) return { kind: d0, state: e.values as State };
+    if (d0 === 0 || d0 === 1 || d0 === 2) return { kind: d0, state: e.values as State };
     if (d0 > 2) throw mkBr(d0 - 3, e.values);
     throw mkBr(d0, e.values);
   };
@@ -889,7 +928,7 @@ function genScope(typeMod: any, _mod: Module, memoryExport: TArg<Uint8Array>, se
       isBr(e) &&
       typeof e.depth === 'string' &&
       label &&
-      (e.depth === label || e.depth === `${label}.loop.body`) &&
+      (e.depth === label || e.depth === `${label}.loop` || e.depth === `${label}.loop.body`) &&
       state.length === width + 1
     )
       return state.slice(1) as State;
@@ -980,6 +1019,10 @@ function genScope(typeMod: any, _mod: Module, memoryExport: TArg<Uint8Array>, se
         } catch (e) {
           const h = handleLoopBr<State>(e, label);
           if (h.kind === 2) return h.state;
+          if (h.kind === 1) {
+            state = h.state;
+            continue;
+          }
           state = h.state; // continue: then evaluate cond
         }
         if (cond(...state)) continue;
@@ -993,14 +1036,19 @@ function genScope(typeMod: any, _mod: Module, memoryExport: TArg<Uint8Array>, se
       body: (...s: State) => State,
       label?: string
     ): State {
-      for (; cond(...state); state = inc(...state)) {
+      while (cond(...state)) {
         try {
           state = normState<State>(body(...state));
         } catch (e) {
           const h = handleLoopBr<State>(e, label);
           if (h.kind === 2) return h.state;
-          state = h.state; // continue
+          if (h.kind === 1) {
+            state = h.state;
+            continue;
+          }
+          state = h.state; // continue: run inc
         }
+        state = inc(...state);
       }
       return state;
     },
@@ -1012,15 +1060,22 @@ function genScope(typeMod: any, _mod: Module, memoryExport: TArg<Uint8Array>, se
     ) {
       const n = N as number;
       const width = state.length;
-      for (let i = 0; i < n; i++) {
+      let i = 0;
+      while (i < n) {
         try {
           state = normState<State>(body(i, ...state));
         } catch (e) {
           const h = handleLoopBr<State>(e, label);
           const s = doNCounterState(e, label, h.state, width);
           if (h.kind === 2) return s;
+          if (h.kind === 1) {
+            if (h.state.length === width + 1) i = h.state[0] as number;
+            state = s;
+            continue;
+          }
           state = s; // continue
         }
+        i++;
       }
       return state;
     },
@@ -1039,6 +1094,11 @@ function genScope(typeMod: any, _mod: Module, memoryExport: TArg<Uint8Array>, se
           const h = handleLoopBr<State>(e, label);
           const s = doNCounterState(e, label, h.state, width);
           if (h.kind === 2) return s;
+          if (h.kind === 1) {
+            if (h.state.length === width + 1) cnt = h.state[0] as number;
+            state = s;
+            continue;
+          }
           state = s; // continue
         }
         if (++cnt >= N) return state;

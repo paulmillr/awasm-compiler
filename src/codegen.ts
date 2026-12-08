@@ -449,7 +449,7 @@ function genScope(
       // return outputs
       const res = [];
       for (let i = 0; i < blockNode.outputs!.length; i++) {
-        const type = as(mg.ops.get(blockNode.outputs![i]), 'op').type;
+        const type = types.nodeRetType(mg, mg.byIdx(blockNode.outputs![i]));
         res.push(mg.op(type, 'nodeOutput', [mg.byIdx(blockIdx)], { pos: i }));
       }
       return FnOpShape.encode(shape, res);
@@ -1750,12 +1750,31 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
               Array.from(argUsers).every(
                 (u) => u === idx || (u !== pScope && utils.Path.cmp(u, idx) < 0)
               );
+            const hasInterveningLoop = () => {
+              for (const cur of fn.ops.getStack(idx)) {
+                if (cur.idx === idx || cur.idx === pScope) continue;
+                if (utils.Path.isParent(pScope, cur.idx) && cur.node.kind === 'loop') return true;
+              }
+              return false;
+            };
+            const readsLocal = (instrs: Instr | Instr[], localId: number): boolean => {
+              if (Array.isArray(instrs)) return instrs.some((op) => readsLocal(op, localId));
+              return instrs?.TAG === 'local.get' && Number(instrs.data) === localId;
+            };
+            const hasDeferredRead = (localId: number): boolean => {
+              for (const k in singleUsed) if (readsLocal(singleUsed[k], localId)) return true;
+              for (const k in teeCache)
+                if (!forcedEager.has(k) && readsLocal(teeCache[k].ops, localId)) return true;
+              return false;
+            };
             if (
               pLocal >= 0 &&
               !reusedLocals.has(pLocal) &&
               singleSlotUse &&
               noLateUsers &&
-              !pNode.outputs.includes(argId)
+              !pNode.outputs.includes(argId) &&
+              !hasInterveningLoop() &&
+              !hasDeferredRead(pLocal)
             ) {
               reusedLocals.add(pLocal);
               outIdx.push(pLocal);
@@ -1884,11 +1903,26 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           pushOps(condInstr!);
           ops.push({ TAG: 'br_if', data: _0n });
         } else {
-          const overwritten = new Set<NodeIdx>();
+          const overwrittenLocals = new Set<number>();
           for (let i = 0; i < len; i++)
-            if (changed[i] && targetArgIds[i]) overwritten.add(targetArgIds[i]!);
-          const condArg = n.args[n.args.length - 1];
-          const condHazard = overwritten.size > 0 && dependsOn(condArg, overwritten);
+            if (changed[i] && outIdx[i] >= 0) overwrittenLocals.add(outIdx[i]);
+          const instrReadsOverwritten = (
+            instrs: Instr | Instr[],
+            seen = new Set<NodeIdx>()
+          ): boolean => {
+            if (Array.isArray(instrs))
+              return instrs.some((op) => instrReadsOverwritten(op, seen));
+            if (!instrs) return false;
+            if (instrs.TAG === 'local.get' && overwrittenLocals.has(Number(instrs.data)))
+              return true;
+            if (instrs.TAG === 'local.tee_cache' && !seen.has(instrs.idx)) {
+              seen.add(instrs.idx);
+              if (teeCache[instrs.idx] && !forcedEager.has(instrs.idx))
+                return instrReadsOverwritten(teeCache[instrs.idx].ops, seen);
+            }
+            return false;
+          };
+          const condHazard = overwrittenLocals.size > 0 && instrReadsOverwritten(condInstr!);
           if (condHazard) {
             const condTmp = getNextId('i32', false);
             pushOps(condInstr!);
@@ -1955,7 +1989,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       ops.push({ TAG: 'memory.copy', data: { src: 0, dst: 0 } });
       isVoid = true;
     } else {
-      const fnNode = as(fn.ops.root, 'function');
+      const fnNode = fn.getCurFn().node;
       console.error(fnNode.name, fn.ops.format());
       console.error('UNKNOWN NODE', idx, n, fn.ops.usedBy.get(idx), fn.ops.usedWeak.get(idx));
       throw new Error('processNode: unknown node');
@@ -2574,6 +2608,10 @@ function checkFn(fn: ModuleGraph, final = false) {
       for (const u of users) console.error('USER', u, fn.ops.get(u));
       throw new Error('virtual node');
     }
+    if (node.op === 'atomic.fence') {
+      for (const k in as(fn.ops.root, 'module').memory) checkStore(node, idx, k);
+      return;
+    }
     if (node.op.includes('atomic')) checkStore(node, idx, node.opts.name);
     if (!['load', 'store', 'call', 'fill', 'copy', 'br', 'br_if'].includes(node.op)) return;
     if (node.op === 'load') checkLoad(node, idx, node.opts.name);
@@ -2609,8 +2647,12 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
     throw new TypeError(`"opts" expected object, got type=${typeof opts}`);
   let mod = m.clone();
 
+  let maxLanes = 4;
+  for (const fn of Object.values(mod.functions) as any) {
+    if (fn.batch && fn.opts?.lanes > maxLanes) maxLanes = fn.opts.lanes;
+  }
   let BATCH_SIZE = 1;
-  if (opts.useSIMD) BATCH_SIZE *= 4;
+  if (opts.useSIMD) BATCH_SIZE *= maxLanes;
   if (opts.useThreads) BATCH_SIZE *= 10 * 1024;
 
   mod = workers.addBatch(mod, opts);

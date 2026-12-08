@@ -2,6 +2,8 @@ import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual } from 'node:assert';
 import * as js from '../src/js.ts';
 import * as wasm from '../src/wasm.ts';
+import { Module, array, scalar } from '../src/module.ts';
+import { toJs, toWasm } from '../src/codegen.ts';
 
 describe('JS', () => {
   it('genObject', () => {
@@ -288,7 +290,7 @@ const memory_i32 = new Int32Array(__buf);
 
 function main() {
     
-    Atomics.add(memory_i32, 0, (1|0))|0;
+    (Atomics.add(memory_i32, 0, (1|0))|0);
 return ;
 }
 const instance = { exports: {main, memory: { buffer: __buf }}};
@@ -340,6 +342,110 @@ const instance = { exports: {main, memory: { buffer: __buf }}};
     new Int32Array(generated.memory.buffer)[0] = 0xa5a5a5a5 | 0;
     new Int32Array(generated.memory.buffer)[1] = 0x5a5a5a5a | 0;
     deepStrictEqual(generated.main(), -1);
+  });
+
+  it('matches Wasm on i32 neg/abs/min/max, trunc_u precedence, atomic precedence, jsOutObject multi-return, and unaligned memory', () => {
+    const m = new Module('js_correctness')
+      .mem('cell', scalar('u32', {}))
+      .mem('unaligned', array('u8', { noPadSize: true }, 5))
+      .fn('pair', ['u32'], ['u32', 'u32'], (f, x) => {
+        const { u32 } = f.types;
+        return [u32.add(x, u32.const(1)), u32.xor(x, u32.const(0xff))];
+      })
+      .fn('usePair', ['u32'], 'u32', (f, x) => {
+        const { u32 } = f.types;
+        const [a, b] = f.functions.pair.call(x);
+        return u32.add(a, b);
+      })
+      .fn('negMin', ['i32'], 'i32', (f, x) => f.types.i32.neg(x))
+      .fn('absMin', ['i32'], 'i32', (f, x) => f.types.i32.abs(x))
+      .fn('minMaxS', ['i32', 'i32'], ['i32', 'i32'], (f, a, b) => [
+        f.types.i32.min(a, b),
+        f.types.i32.max(a, b),
+      ])
+      .fn('truncUMask', ['f64'], 'u32', (f, x) => {
+        const { f64, u32 } = f.types;
+        return u32.and(f64.toN('u32', x), u32.const(0xff));
+      })
+      .fn('atomicPrec', ['u32'], 'u32', (f, v) => {
+        const { u32 } = f.types;
+        const prev = f.memory.cell.atomics.add(v);
+        return u32.and(prev, u32.const(0xff));
+      })
+      .fn('f64Rem', ['f64', 'f64'], 'f64', (f, a, b) => f.types.f64.rem(a, b))
+      .fn('f32Rem', ['f32', 'f32'], 'f32', (f, a, b) => f.types.f32.rem(a, b));
+
+    const opts = { shared: true, useThreads: true };
+    const wasmInst = js.exec(toWasm(m, opts));
+    const jsInst = js.exec(toJs(m, opts));
+    const jsObjInst = js.exec(toJs(m, { ...opts, jsOutObject: true }));
+
+    deepStrictEqual(jsInst.negMin(-0x80000000), wasmInst.negMin(-0x80000000));
+    deepStrictEqual(jsInst.negMin(-0x80000000), -0x80000000);
+    deepStrictEqual(jsInst.absMin(-0x80000000), wasmInst.absMin(-0x80000000));
+    deepStrictEqual(jsInst.absMin(0xffffffff), wasmInst.absMin(0xffffffff));
+    deepStrictEqual(jsInst.minMaxS(0xffffffff, 1), wasmInst.minMaxS(0xffffffff, 1));
+    deepStrictEqual(jsInst.truncUMask(0x12345678), wasmInst.truncUMask(0x12345678));
+    deepStrictEqual(jsInst.truncUMask(0x800000ab), wasmInst.truncUMask(0x800000ab));
+    deepStrictEqual(jsInst.usePair(42), wasmInst.usePair(42));
+    deepStrictEqual(jsObjInst.usePair(42), wasmInst.usePair(42));
+
+    // Atomic precedence: cell starts at 0x105 -> add(1) returns 0x105, & 0xff === 5
+    new Uint32Array(wasmInst.memory.buffer)[0] = 0x105;
+    new Uint32Array(jsInst.memory.buffer)[0] = 0x105;
+    deepStrictEqual(jsInst.atomicPrec(1), wasmInst.atomicPrec(1));
+    deepStrictEqual(jsInst.atomicPrec(1), 6);
+
+    // Float rem with Infinity divisor
+    deepStrictEqual(jsInst.f64Rem(5.5, Infinity), 5.5);
+    deepStrictEqual(wasmInst.f64Rem(5.5, Infinity), 5.5);
+    deepStrictEqual(jsInst.f64Rem(5.5, -Infinity), 5.5);
+    deepStrictEqual(wasmInst.f64Rem(5.5, -Infinity), 5.5);
+    deepStrictEqual(Object.is(jsInst.f64Rem(-0, Infinity), -0), true);
+    deepStrictEqual(Object.is(wasmInst.f64Rem(-0, Infinity), -0), true);
+    deepStrictEqual(Number.isNaN(jsInst.f64Rem(Infinity, Infinity)), true);
+    deepStrictEqual(Number.isNaN(wasmInst.f64Rem(Infinity, Infinity)), true);
+    deepStrictEqual(jsInst.f32Rem(3.5, Infinity), 3.5);
+    deepStrictEqual(wasmInst.f32Rem(3.5, Infinity), 3.5);
+
+    // Unaligned imported memory buffer (e.g., 5 bytes) should not throw when creating Int32Array view
+    const smallMod = new Module('unaligned_mem')
+      .mem('b', array('u8', { noPadSize: true }, 5))
+      .fn('get', [], 'u32', (f) => f.memory.b.as8('u32')[4].get());
+    const smallJs = js.exec(toJs(smallMod));
+    smallJs.memory[4] = 77;
+    deepStrictEqual(smallJs.get(), 77);
+  });
+
+  it('jsStateArray supports i64 block state without Float64Array TypeError and emitRegion tracks string local mutability', () => {
+    const rawMod = {
+      name: 'i64_state_arr',
+      memory: { size: 0 },
+      functions: [
+        {
+          name: 'pass64',
+          inputs: ['i64'],
+          outputs: ['i64'],
+          export: true,
+          locals: [{ count: 1n, type: 'i64' }],
+          instructions: [
+            { TAG: 'local.get', data: 0n },
+            { TAG: 'block', data: { inputs: ['i64'], outputs: ['i64'] } },
+            { TAG: 'local.set', data: 1n },
+            { TAG: 'local.get', data: 1n },
+            { TAG: 'end', data: undefined },
+            { TAG: 'local.set', data: 1n },
+            { TAG: 'local.get', data: 1n },
+            { TAG: 'end', data: undefined },
+          ],
+        },
+      ],
+    };
+    const code = js.createJS(rawMod as any, { jsStateArray: true });
+    // Should use a plain JS array (not Float64Array) so BigInt i64 values don't throw TypeError
+    deepStrictEqual(code.includes('Float64Array'), false);
+    const inst = js.exec(js.wrapModule(rawMod as any, code, {}));
+    deepStrictEqual(inst.pass64(0x123456789abcdef0n), 0x123456789abcdef0n);
   });
 });
 

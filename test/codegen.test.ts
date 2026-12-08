@@ -9876,6 +9876,412 @@ describe('Review regressions', () => {
       deepStrictEqual(wasmInst.swapLoop(n, a, b), jsInst.swapLoop(n, a, b));
     }
   });
+
+  it('void-block coalescing guards intervening loops and deferred reads, and namedBlock uses nodeRetType', () => {
+    const mod = new Module('codegen_correctness')
+      // 1. namedBlock returning a u64 comparison (node.type='u64', nodeRetType='u32')
+      .fn('blockCmpOut', ['u64', 'u64'], 'u32', (f, a, b) => {
+        const { u64, u32 } = f.types;
+        const [eq] = f.block([u32.const(0)], () => [u64.eq(a, b)]);
+        return u32.add(eq, u32.const(10));
+      })
+      // 2. Parent void-block with intervening loop before child block touching same state slot
+      .fn('interveningLoopCoalesce', ['u32', 'u32'], 'u32', (f, x, n) => {
+        const { u32 } = f.types;
+        const [res] = f.block([x], (v) => {
+          const [looped] = f.doN([v], n, (i, acc) => [u32.add(acc, u32.add(i, u32.const(1)))]);
+          const [child] = f.block([looped], (c) => {
+            f.brIf(0, u32.gt(c, u32.const(20)), u32.add(c, u32.const(100)));
+            return [u32.add(c, u32.const(1))];
+          });
+          // Uses original parent state `v` AFTER both loop and child block
+          return [u32.add(child, u32.mul(v, u32.const(10)))];
+        });
+        return res;
+      })
+      // 3. Parent void-block with deferred single-use expression reading pLocal across child block
+      .fn('deferredReadCoalesce', ['u32', 'u32'], 'u32', (f, x, flag) => {
+        const { u32 } = f.types;
+        const [res] = f.block([x], (v) => {
+          const deferred = u32.mul(v, u32.const(7));
+          const [child] = f.block([v], (c) => {
+            f.brIf(0, flag, u32.add(c, u32.const(5)));
+            return [u32.add(c, u32.const(1))];
+          });
+          return [u32.add(deferred, child)];
+        });
+        return res;
+      });
+    const opts = { optimize: true, lowerWasm: true, wasmBlockType: false, wasmTee: true };
+    const wasmInst = exec(toWasm(mod, opts));
+    const jsInst = exec(toJs(mod));
+    deepStrictEqual(wasmInst.blockCmpOut(5n, 5n), 11);
+    deepStrictEqual(jsInst.blockCmpOut(5n, 5n), 11);
+    deepStrictEqual(wasmInst.blockCmpOut(5n, 6n), 10);
+    deepStrictEqual(jsInst.blockCmpOut(5n, 6n), 10);
+    for (const [x, n] of [
+      [3, 0],
+      [3, 4],
+      [15, 5],
+    ]) {
+      deepStrictEqual(wasmInst.interveningLoopCoalesce(x, n), jsInst.interveningLoopCoalesce(x, n));
+    }
+    for (const [x, flag] of [
+      [4, 0],
+      [4, 1],
+      [11, 0],
+      [11, 1],
+    ]) {
+      deepStrictEqual(wasmInst.deferredReadCoalesce(x, flag), jsInst.deferredReadCoalesce(x, flag));
+    }
+  });
+
+  it('atomic.fence orders multiple memory segments and batchFn supports lanes > 4', () => {
+    const fenceMod = new Module('atomic_fence_mod')
+      .mem('a', scalar('u32', {}))
+      .mem('b', scalar('u32', {}))
+      .fn('fenced', ['u32'], 'u32', (f, x) => {
+        const { u32 } = f.types;
+        f.memory.a.set(x);
+        const bv = f.memory.b.get();
+        f.memory.a.atomics.fence();
+        f.memory.b.set(u32.add(bv, x));
+        return u32.add(f.memory.a.get(), f.memory.b.get());
+      });
+    testBothOpts(fenceMod, { shared: true, useThreads: true }, (inst) => {
+      deepStrictEqual(inst.fenced(7), 14);
+      deepStrictEqual(inst.fenced(3), 13);
+    });
+
+    const batch8 = new Module('batch_lanes_8')
+      .batchMem('buf', array('u32', {}, 2))
+      .batchFn('addOne', { lanes: 8 }, [], (f, lanes, pos) => {
+        const T = f.getType('u32', lanes);
+        const cur = f.memory.buf.lanes(lanes)[pos];
+        for (let i = 0; i < 2; i++) cur[i].set(T.add(cur[i].get(), T.const(1)));
+      });
+    testBothOpts(batch8, { useSIMD: true, noRuntime: true }, (inst) => {
+      const chunks = inst.segments.buf_chunks;
+      deepStrictEqual(chunks.length, 8);
+      for (let c = 0; c < 8; c++) {
+        const dv = new DataView(chunks[c].buffer, chunks[c].byteOffset, 8);
+        dv.setUint32(0, c * 2, true);
+        dv.setUint32(4, c * 2 + 1, true);
+      }
+      inst.addOne(0, 8, 1);
+      for (let c = 0; c < 8; c++) {
+        const dv = new DataView(chunks[c].buffer, chunks[c].byteOffset, 8);
+        deepStrictEqual([dv.getUint32(0, true), dv.getUint32(4, true)], [c * 2 + 1, c * 2 + 2]);
+      }
+    });
+  });
+
+  it('motion does not hoist trapping ops and optimizer handles traps, float identities, const compares, and 3-arg small-int and', () => {
+    const mod = new Module('opt_motion_safety')
+      // Guarded div/rem/trunc must not be hoisted out of ifElse
+      .fn('safeDiv', ['u32', 'u32'], 'u32', (f, a, b) => {
+        const { u32 } = f.types;
+        const [out] = f.ifElse(
+          u32.ne(b, u32.const(0)),
+          [u32.const(0)],
+          () => [u32.div(a, b)],
+          () => [u32.const(999)]
+        );
+        return out;
+      })
+      .fn('safeTrunc', ['f64', 'u32'], 'i32', (f, x, ok) => {
+        const { f64, i32 } = f.types;
+        const [out] = f.ifElse(
+          ok,
+          [i32.const(0)],
+          () => [f64.toN('i32', x)],
+          () => [i32.const(-1)]
+        );
+        return out;
+      })
+      // Dead constant div-by-zero must not crash compiler at compile time
+      .fn('constTrapDead', ['u32'], 'i32', (f, take) => {
+        const { i32 } = f.types;
+        const [out] = f.ifElse(
+          take,
+          [i32.const(0)],
+          () => [i32.div(i32.const(10), i32.const(0))],
+          () => [i32.const(42)]
+        );
+        return out;
+      })
+      // Constant float/i64 comparison folds to u32 maskType
+      .fn('constCmpFold', [], 'u32', (f) => {
+        const { f64, i64, u32 } = f.types;
+        return u32.add(f64.eq(f64.const(2.5), f64.const(2.5)), i64.lt(i64.const(1n), i64.const(3n)));
+      })
+      // Float -0 + 0 must produce +0 (must not fold away + 0)
+      .fn('negZeroPlusZero', ['f64'], 'f64', (f, x) => {
+        const { f64 } = f.types;
+        return f64.add(x, f64.const(0));
+      })
+      // Float variadic add (right-associative: a + (b + c)) must not reassociate constants
+      .fn('floatAssoc', ['f64'], 'f64', (f, x) => {
+        const { f64 } = f.types;
+        return f64.add(f64.const(1e308), f64.const(-1e308), x);
+      })
+      // Small-int 3-arg and must keep all operands (normalizedSource guard)
+      .fn('smallAnd3', ['u32', 'u32'], 'u8', (f, a, b) => {
+        const { u32, u8 } = f.types;
+        const masked = u32.and(a, b, u32.const(0xff));
+        return u8.fromN('u32', masked);
+      });
+
+    const wasmInst = exec(toWasm(mod));
+    const jsInst = exec(toJs(mod));
+    for (const inst of [wasmInst, jsInst]) {
+      deepStrictEqual(inst.safeDiv(10, 0), 999);
+      deepStrictEqual(inst.safeDiv(10, 2), 5);
+      deepStrictEqual(inst.safeTrunc(NaN, 0), -1);
+      deepStrictEqual(inst.safeTrunc(12.9, 1), 12);
+      deepStrictEqual(inst.constTrapDead(0), 42);
+      deepStrictEqual(inst.constCmpFold(), 2);
+      deepStrictEqual(Object.is(inst.negZeroPlusZero(-0), 0), true);
+      deepStrictEqual(inst.floatAssoc(-1e308), -Infinity);
+      deepStrictEqual(inst.smallAnd3(0xab, 0x0f), 0x0b);
+    }
+  });
+
+  it('lowerU64Arg handles caller-before-callee and preserves block/loop state args', () => {
+    const mod = new Module('u64_arg_order')
+      // Caller declared BEFORE callee
+      .fn('caller', ['u64', 'u32'], 'u64', (f, a, n) => {
+        const { u64 } = f.types;
+        const [acc] = f.doN([a], n, (_i, cur) => {
+          const [next] = f.functions.callee.call(cur, u64.const(3n));
+          return [next];
+        });
+        return acc;
+      })
+      .fn('callee', ['u64', 'u64'], 'u64', (f, x, y) => f.types.u64.add(x, y));
+
+    const wasmInst = exec(toWasm(mod));
+    const jsInst = exec(toJs(mod));
+    for (const [a, n] of [
+      [0x1_0000_0000n, 0],
+      [0x1_ffff_fffen, 4],
+      [0xffff_ffff_ffff_fffdn, 2],
+    ] as const) {
+      deepStrictEqual(jsInst.caller(a, n), wasmInst.caller(a, n));
+    }
+  });
+
+  it('SIMD swizzle, f32x4 bitselect, conversions, runtime u64 atomics, and runtime loop header br', () => {
+    const mod = new Module('simd_runtime_correctness')
+      .mem('f32Out', array('f32x4', {}, 2))
+      .mem('u32Out', array('u32x4', {}, 2))
+      .mem('u8Out', array('u8x16', {}, 1))
+      .fn('simdOps', [], 'void', (f) => {
+        const { f32x4, u32x4, i32, u8x16 } = f.types;
+        const a = f32x4.laneOffsets(1);
+        const b = f32x4.laneOffsets(10);
+        // f32x4.select with comparison mask AND with partial bitmask (u32x4)
+        const cmp = f32x4.lt(a, f32x4.const(3));
+        f.memory.f32Out[0].set(f32x4.select(cmp, a, b));
+        // Partial bitmask on f32x4 (flip sign bit via bitselect of -a and +a with 0x80000000)
+        const signMask = u32x4.const(0x80000000);
+        f.memory.f32Out[1].set(f32x4.select(signMask, f32x4.neg(a), a));
+        // u32x4.from('i32', array) must pack distinct lanes, not splat lane 0
+        const packed = u32x4.fromN('i32', [i32.const(1), i32.const(2), i32.const(3), i32.const(4)]);
+        f.memory.u32Out[0].set(packed);
+        // u32x4.swizzle (non-u8x16 swizzle)
+        const mask = u32x4.fromN('u32', [
+          f.types.u32.const(0x07060504),
+          f.types.u32.const(0x03020100),
+          f.types.u32.const(0x0f0e0d0c),
+          f.types.u32.const(0x0b0a0908),
+        ]);
+        f.memory.u32Out[1].set(u32x4.swizzle(packed, mask));
+        // u8x16.eq must return 0xff per true lane
+        f.memory.u8Out[0].set(u8x16.eq(u8x16.laneOffsets(0), u8x16.const(2)));
+      })
+      .fn('u64x2ToU32x2', [], 'u32', (f) => {
+        const { u64x2, u32x2 } = f.types;
+        const v = u64x2.fromN('u64', [
+          f.types.u64.const(0x0000_0002_0000_0001n),
+          f.types.u64.const(0x0000_0004_0000_0003n),
+        ]);
+        const [lo, hi] = u64x2.to('u32x2', v);
+        const sum = u32x2.add(lo, hi);
+        return f.types.u32.add(u32x2.extractLane(sum, 0), u32x2.extractLane(sum, 1));
+      })
+      .fn('f64ToU32Add', ['f64'], 'u32', (f, x) => {
+        const { f64, u32 } = f.types;
+        return u32.add(f64.toN('u32', x), u32.const(5));
+      })
+      .fn('loopHeaderBr', ['u32'], 'u32', (f, n) => {
+        const { u32 } = f.types;
+        const [acc] = f.doWhile(
+          [u32.const(0), n],
+          (_a, rem) => u32.gt(rem, u32.const(0)),
+          (a, rem) => {
+            const nextRem = u32.sub(rem, u32.const(1));
+            const nextA = u32.add(a, rem);
+            // Branch directly to `${label}.loop` when rem > 1 (skipping post-body cond)
+            f.brIf('w.loop', u32.gt(rem, u32.const(1)), nextA, nextRem);
+            return [nextA, nextRem];
+          },
+          'w'
+        );
+        return acc;
+      });
+
+    testBoth(mod, (inst) => {
+      inst.simdOps();
+      const f32v = new Float32Array(inst.segments.f32Out.buffer, inst.segments.f32Out.byteOffset, 8);
+      deepStrictEqual(Array.from(f32v), [1, 2, 12, 13, -1, -2, -3, -4]);
+      const u32v = new Uint32Array(inst.segments.u32Out.buffer, inst.segments.u32Out.byteOffset, 8);
+      deepStrictEqual(Array.from(u32v), [1, 2, 3, 4, 2, 1, 4, 3]);
+      deepStrictEqual(
+        Array.from(inst.segments.u8Out),
+        [0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      );
+      deepStrictEqual(inst.u64x2ToU32x2(), 10);
+      deepStrictEqual(inst.f64ToU32Add(12.9), 17);
+      deepStrictEqual(inst.loopHeaderBr(5), 15);
+    });
+
+    // 64-bit atomics across Wasm and runtime
+    const atomic64Mod = new Module('atomic64_mod')
+      .mem('a64', scalar('u64', {}))
+      .fn('atomic64', [], 'u32', (f) => {
+        const { u64, u32 } = f.types;
+        f.memory.a64.atomics.store(u64.const(0x1_0000_0000n));
+        const prev = f.memory.a64.atomics.add(u64.const(5n));
+        const after = f.memory.a64.atomics.compareExchange(
+          u64.const(0x1_0000_0005n),
+          u64.const(0x2_0000_0009n)
+        );
+        const finalVal = f.memory.a64.atomics.load();
+        return u32.add(
+          u64.eq(prev, u64.const(0x1_0000_0000n)),
+          u64.eq(after, u64.const(0x1_0000_0005n)),
+          u64.eq(finalVal, u64.const(0x2_0000_0009n))
+        );
+      });
+    for (const inst of [
+      exec(toWasm(atomic64Mod, { shared: true, useThreads: true })),
+      toRuntime(getRuntimeTypeMod, atomic64Mod, {})(),
+    ]) {
+      deepStrictEqual(inst.atomic64(), 3);
+    }
+
+    // u32x2.shuffleLanes validates pattern length and integer indices
+    throws(() => {
+      const bad = new Module('bad_mask_shuffle').fn('f', [], 'u32', (f) => {
+        const { u32x2 } = f.types;
+        const v = u32x2.const(1);
+        return u32x2.extractLane(u32x2.shuffleLanes(v, v, [0]), 0);
+      });
+      toWasm(bad);
+    }, /pattern length mismatch/);
+  });
+
+  it('memory byteView/rangeView bounds, noPadSize swapEndianness get, signed byte lanes, and worker batch edge cases', () => {
+    // 1. byteView rejects insufficient padding (size=5/6/7 with paddedSize=size needs 3/2/1 bytes for as32)
+    for (const len of [5, 6, 7]) {
+      throws(() => {
+        const m = new Module(`bad_byteview_${len}`)
+          .mem('buf', array('u8', {}, 16))
+          .fn('f', [], 'u32', (f) => f.memory.buf.range(0, len).as32()[0].get());
+        toWasm(m);
+      }, /not enough padding/);
+    }
+
+    // 2. rangeView rejects negative pos and negative len
+    throws(() => {
+      const m = new Module('bad_range_pos')
+        .mem('buf', array('u32', {}, 4))
+        .fn('f', [], 'u32', (f) => f.memory.buf.range(-1, 2)[0].get());
+      toWasm(m);
+    }, /invalid pos/);
+    throws(() => {
+      const m = new Module('bad_range_len')
+        .mem('buf', array('u32', {}, 4))
+        .fn('f', [], 'u32', (f) => f.memory.buf.range(1, -1)[0].get());
+      toWasm(m);
+    }, /invalid len/);
+
+    // 3. swapEndianness array get() on noPadSize 5-element u32 array at end of memory
+    const beMod = new Module('nopad_be')
+      .mem('arr', array('u32', { swapEndianness: true, noPadSize: true }, 5))
+      .fn('sum', [], 'u32', (f) => {
+        const vals = f.memory.arr.get();
+        return f.types.u32.add(...vals);
+      });
+    testBoth(beMod, (inst) => {
+      const dv = new DataView(inst.memory.buffer);
+      for (let i = 0; i < 5; i++) dv.setUint32(i * 4, i + 1, false); // big-endian
+      deepStrictEqual(inst.sum(), 15);
+    });
+
+    // 4. Signed sub-word lane load (as8('i32') with 4 lanes) sign-extends consistently on Wasm SIMD, JS, runtime
+    const laneMod = new Module('signed_lane_load')
+      .batchMem('b', array('u8', {}, 4))
+      .batchFn('loadSigned', { lanes: 4 }, [], (f, lanes, pos) => {
+        const T = f.getType('i32', lanes);
+        const chunk = f.memory.b.lanes(lanes)[pos];
+        const v = chunk.as8('i32')[0].get();
+        // Store 1 if v < 0 else 0
+        const neg = T.lt(v, T.const(0));
+        chunk.as8('u32')[1].set(T.select(neg, T.const(1), T.const(0)) as any);
+      });
+    testBothOpts(laneMod, { useSIMD: true }, (inst) => {
+      const chunks = inst.segments.b_chunks;
+      const inputs = [0x80, 0x7f, 0xff, 0x00];
+      const expected = [1, 0, 1, 0];
+      const count = Math.min(chunks.length, 4);
+      for (let i = 0; i < count; i++) chunks[i][0] = inputs[i];
+      inst.loadSigned(0, count, 1);
+      deepStrictEqual(
+        Array.from({ length: count }, (_, i) => chunks[i][1]),
+        expected.slice(0, count)
+      );
+    });
+
+    // 5. addThreads edge cases: len=0, len=1, perBatch=0, and len*perBatch > 2^32 with perThread
+    const thBase = new Module('thread_edges')
+      .batchMem('out', array('u32', {}, 1))
+      .batchFn('work', { lanes: 1, perThread: 1024 }, [], (f, lanes, pos) => {
+        const T = f.getType('u32', lanes);
+        const cell = f.memory.out.lanes(lanes)[pos][0];
+        cell.set(T.add(cell.get(), T.const(1)));
+      });
+    const thImports = {
+      env: {
+        initWorkers: () => {},
+        _worker_onlineBridge: () => 0,
+        _worker_notifyBridge: () => 0,
+      },
+    };
+    for (const inst of [
+      exec(toWasm(thBase, { shared: true, useThreads: true }), thImports),
+      exec(toJs(thBase, { shared: true, useThreads: true }), thImports),
+    ]) {
+      const readChunk = (c: number) =>
+        new DataView(inst.segments.out_chunks[c].buffer, inst.segments.out_chunks[c].byteOffset, 4).getUint32(
+          0,
+          true
+        );
+      // len = 0 must not trap or touch memory
+      inst.work(0, 0, 0);
+      deepStrictEqual([readChunk(0), readChunk(1)], [0, 0]);
+      // perBatch = 0 with len = 1 must not divide by zero
+      inst.work(0, 1, 0);
+      deepStrictEqual([readChunk(0), readChunk(1)], [1, 0]);
+      // perBatch = 0 with len = 2 (no online workers) must not divide by zero
+      inst.work(0, 2, 0);
+      deepStrictEqual([readChunk(0), readChunk(1)], [2, 1]);
+      // len * perBatch > 2^32 (len = 2, perBatch = 0x80000000 -> 2^32) must not overflow u32
+      inst.work(0, 2, 0x8000_0000);
+      deepStrictEqual([readChunk(0), readChunk(1)], [3, 2]);
+    }
+  });
 });
 
 it.runWhen(import.meta.url);

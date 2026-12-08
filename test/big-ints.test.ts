@@ -401,6 +401,141 @@ describe('BigInt', () => {
       }
     });
   });
+
+  it('dynamic u128/i128 mul, div, rem, neg, abs, u128x2 laneOffsets/swapEndianness, and i64/u64->f32 single rounding', () => {
+    const m = new Module('bigIntDynamicOps')
+      .mem('in128u', array('u128', {}, 2))
+      .mem('out128u', array('u128', {}, 1))
+      .mem('in128s', array('i128', {}, 2))
+      .mem('out128s', array('i128', {}, 3))
+      .mem('inVec', array('u128x2', {}, 1))
+      .mem('outVec', array('u128x2', {}, 2))
+      .mem('bytes', array('u8', {}, 16))
+      .fn('u128Ops', [], 'void', (f) => {
+        const { u128 } = f.types;
+        const a = f.memory.in128u[0].get();
+        const b = f.memory.in128u[1].get();
+        f.memory.out128u[0].set(u128.mul(a, b));
+      })
+      .fn('i128Ops', [], 'void', (f) => {
+        const { i128 } = f.types;
+        const a = f.memory.in128s[0].get();
+        const b = f.memory.in128s[1].get();
+        f.memory.out128s[0].set(i128.mul(a, b));
+        f.memory.out128s[1].set(i128.neg(a));
+        f.memory.out128s[2].set(i128.abs(a));
+      })
+      .fn('vecOps', [], 'void', (f) => {
+        const { u128x2 } = f.types;
+        f.memory.outVec[0].set(u128x2.laneOffsets(10));
+        f.memory.outVec[1].set(u128x2.swapEndianness(f.memory.inVec[0].get()));
+      });
+
+    const m64 = new Module('u64F32AndNarrowLoad')
+      .mem('inU64', array('u64', {}, 1))
+      .mem('inI64', array('i64', {}, 1))
+      .mem('bytes', array('u8', {}, 16))
+      .fn('u64ToF32', [], 'f32', (f) => f.types.u64.toN('f32', f.memory.inU64[0].get()))
+      .fn('i64ToF32', [], 'f32', (f) => f.types.i64.toN('f32', f.memory.inI64[0].get()))
+      .fn('loadU64Byte', [], 'u32', (f) => {
+        const { u64, u32 } = f.types;
+        const v = f.memory.bytes.as8('u64')[0].get();
+        return u32.and(u64.eq(v, u64.const(128n)), u32.const(1));
+      })
+      .fn('loadI64Byte', [], 'u32', (f) => {
+        const { i64, u32 } = f.types;
+        const v = f.memory.bytes.as8('i64')[0].get();
+        return u32.and(i64.eq(v, i64.const(-128n)), u32.const(1));
+      });
+
+    const mDiv = new Module('bigIntDynamicDiv')
+      .mem('in128u', array('u128', {}, 2))
+      .mem('out128u', array('u128', {}, 2))
+      .mem('in128s', array('i128', {}, 2))
+      .mem('out128s', array('i128', {}, 2))
+      .fn('u128Div', [], 'void', (f) => {
+        const { u128 } = f.types;
+        const a = f.memory.in128u[0].get();
+        const b = f.memory.in128u[1].get();
+        f.memory.out128u[0].set(u128.div(a, b));
+        f.memory.out128u[1].set(u128.rem(a, b));
+      })
+      .fn('i128Div', [], 'void', (f) => {
+        const { i128 } = f.types;
+        const a = f.memory.in128s[0].get();
+        const b = f.memory.in128s[1].get();
+        f.memory.out128s[0].set(i128.div(a, b));
+        f.memory.out128s[1].set(i128.rem(a, b));
+      });
+
+    const u128Mask = (1n << 128n) - 1n;
+    const ua = 0x1234_5678_9abc_def0_fedc_ba98_7654_3211n;
+    const ub = 0x0000_0001_0000_0003_0000_0005_0000_0007n;
+    const sa = -0x0123_4567_89ab_cdef_0123_4567_89ab_cdefn;
+    const sb = 0x0000_0000_0001_0003_0000_0005_0000_0009n;
+    const vecIn = [
+      0x0102030405060708090a0b0c0d0e0f10n,
+      0x1112131415161718191a1b1c1d1e1f20n,
+    ];
+    const swap16 = (x: bigint) => {
+      const b = P.U128LE.encode(x);
+      return P.U128LE.decode(b.slice().reverse());
+    };
+    // Double-rounding trap values for 64-bit -> f32:
+    // 2^53 + 2^29 + 1 = 9007199791611905n:
+    // Exact halfway between 2^53 and 2^53 + 2^30 is 2^53 + 2^29.
+    // +1 pushes it strictly above halfway so single-rounded f32 rounds UP to 2^53 + 2^30,
+    // whereas naive i64 -> f64 (rounds to even 2^53 + 2^29) -> f32 rounds DOWN to 2^53!
+    const trapVal = (1n << 53n) + (1n << 29n) + 1n;
+    const expectedF32 = Math.fround(Number((1n << 53n) + (1n << 30n)));
+
+    testBothOpts(m, BIG_OPTS, (mod) => {
+      mod.segments.in128u.set(P.array(2, P.U128LE).encode([ua, ub]));
+      mod.u128Ops();
+      deepStrictEqual(P.array(1, P.U128LE).decode(mod.segments.out128u), [(ua * ub) & u128Mask]);
+
+      mod.segments.in128s.set(P.array(2, P.I128LE).encode([sa, sb]));
+      mod.i128Ops();
+      deepStrictEqual(P.array(3, P.I128LE).decode(mod.segments.out128s), [
+        BigInt.asIntN(128, sa * sb),
+        -sa,
+        sa < 0n ? -sa : sa,
+      ]);
+
+      mod.segments.inVec.set(P.array(2, P.U128LE).encode(vecIn));
+      mod.vecOps();
+      deepStrictEqual(P.array(4, P.U128LE).decode(mod.segments.outVec), [
+        10n,
+        11n,
+        swap16(vecIn[0]),
+        swap16(vecIn[1]),
+      ]);
+    });
+
+    testBothOpts(m64, {}, (mod) => {
+      mod.segments.inU64.set(P.U64LE.encode(trapVal));
+      deepStrictEqual(mod.u64ToF32(), expectedF32);
+      mod.segments.inI64.set(P.I64LE.encode(trapVal));
+      deepStrictEqual(mod.i64ToF32(), expectedF32);
+      mod.segments.inI64.set(P.I64LE.encode(-trapVal));
+      deepStrictEqual(mod.i64ToF32(), -expectedF32);
+
+      // as8('u64') must zero-extend 0x80 -> 128n (not sign-extend to 0xffffffffffffff80n)
+      mod.segments.bytes[0] = 0x80;
+      deepStrictEqual(mod.loadU64Byte(), 1);
+      deepStrictEqual(mod.loadI64Byte(), 1);
+    });
+
+    testBothOpts(mDiv, { ...BIG_OPTS, optimize: false, cseOps: false, motionOps: false }, (mod) => {
+      mod.segments.in128u.set(P.array(2, P.U128LE).encode([ua, ub]));
+      mod.u128Div();
+      deepStrictEqual(P.array(2, P.U128LE).decode(mod.segments.out128u), [ua / ub, ua % ub]);
+
+      mod.segments.in128s.set(P.array(2, P.I128LE).encode([sa, sb]));
+      mod.i128Div();
+      deepStrictEqual(P.array(2, P.I128LE).decode(mod.segments.out128s), [sa / sb, sa % sb]);
+    });
+  });
 });
 
 it.runWhen(import.meta.url);

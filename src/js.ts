@@ -256,8 +256,9 @@ const binaryExpr = (tag: string, left: string, right: string) => {
   if (kind.startsWith('min') || kind.startsWith('max')) {
     const op = kind.slice(0, 3);
     const unsigned = kind.endsWith('_u');
-    const expr =
-      `Math.${op}(${left}${unsigned ? ' >>> 0' : ''}, ` + `${right}${unsigned ? ' >>> 0' : ''})`;
+    const signed = kind.endsWith('_s');
+    const suffix = unsigned ? ' >>> 0' : signed ? ' | 0' : '';
+    const expr = `Math.${op}(${left}${suffix}, ${right}${suffix})`;
     return unsigned ? `(${expr} | 0)` : expr;
   }
   if (tag === 'i32.mul') return `Math.imul(${left}, ${right})`;
@@ -374,9 +375,9 @@ function processInstructions(
   const ATOMIC = (addr: string, offset: number, bs: 1 | 2 | 4, expr: (idx: string) => string) => {
     const byte = OFF(addr, offset);
     const shift = SH(bs);
-    if (bs === 1) return expr(IDX_BYTE(byte, shift));
+    if (bs === 1) return `(${expr(IDX_BYTE(byte, shift))})`;
     const mask = bs - 1;
-    if (isNumber(byte)) return +byte & mask ? ATOMIC_THROW : expr(IDX_BYTE(byte, shift));
+    if (isNumber(byte)) return +byte & mask ? ATOMIC_THROW : `(${expr(IDX_BYTE(byte, shift))})`;
     // Plain Error is intentional: unaligned atomics mean the fixed JS memory model is corrupt.
     return `((__addr)=>((__addr & ${mask}) ? ${ATOMIC_THROW} : (${expr(
       `__addr >>> ${shift}`
@@ -438,11 +439,14 @@ function processInstructions(
   } else if (instr.TAG === 'f32.rem') {
     // Slightly different than Math.fround(b % a), this way it would be precise
     const [left, right] = PAIR();
-    stack.push(`Math.fround(${left} - (Math.trunc(${left} / ${right}) * ${right}))`);
+    stack.push(
+      `((a,b)=>(Math.abs(b)===Infinity?(Math.abs(a)===Infinity?NaN:a):Math.fround(a-(Math.trunc(a/b)*b))))(${left},${right})`
+    );
   } else if (instr.TAG === 'f64.rem') {
     const [left, right] = PAIR();
-    //    stack.push(`(${b} % ${a})`);
-    stack.push(`(${left} - (Math.trunc(${left} / ${right}) * ${right}))`);
+    stack.push(
+      `((a,b)=>(Math.abs(b)===Infinity?(Math.abs(a)===Infinity?NaN:a):(a-(Math.trunc(a/b)*b))))(${left},${right})`
+    );
   } else if (instr.TAG === 'f32.demote_f64') {
     stack.push(`Math.fround(${POP()})`);
   } else if (instr.TAG === 'f32.convert_i32_s') {
@@ -455,7 +459,7 @@ function processInstructions(
     stack.push(U32(POP()));
   } else if (['i32.trunc_f32_u', 'i32.trunc_f64_u'].includes(instr.TAG)) {
     // UB: callers must keep trunc inputs finite/in range; JS output has no trap model.
-    stack.push(`(Math.trunc(${POP()}) >>> 0) | 0`);
+    stack.push(`((Math.trunc(${POP()}) >>> 0) | 0)`);
   } else if (['i32.trunc_f32_s', 'i32.trunc_f64_s'].includes(instr.TAG)) {
     // UB: callers must keep trunc inputs finite/in range; JS output has no trap model.
     stack.push(`(Math.trunc(${POP()}) | 0)`);
@@ -470,7 +474,7 @@ function processInstructions(
   } else if (instr.TAG === 'i32.not') {
     stack.push(`(~${BIT(POP())})`);
   } else if (instr.TAG === 'i32.abs') {
-    stack.push(`(Math.abs(${POP()}) | 0)`);
+    stack.push(`(Math.abs(${I32_BODY(POP())}) | 0)`);
   } else if (['f32.abs', 'f64.abs'].includes(instr.TAG)) {
     stack.push(`Math.abs(${POP()})`);
   } else if (['f32.ceil', 'f64.ceil'].includes(instr.TAG)) {
@@ -579,9 +583,9 @@ function processInstructions(
     const val = stack.pop();
     stack.push(`((${val} / 4294967296) | 0)`);
   } else if (instr.TAG === 'i32.high_big') {
-    stack.push(`Number((BigInt(${stack.pop()}) >> BigInt(32)) & BigInt(0xffffffff))`);
+    stack.push(`(Number((BigInt(${stack.pop()}) >> BigInt(32)) & BigInt(0xffffffff)) | 0)`);
   } else if (instr.TAG === 'i32.low_big') {
-    stack.push(`Number(BigInt(${stack.pop()}) & BigInt(0xffffffff))`);
+    stack.push(`(Number(BigInt(${stack.pop()}) & BigInt(0xffffffff)) | 0)`);
   } else if (instr.TAG === 'i64.join_big') {
     const h = stack.pop()!;
     const l = stack.pop()!;
@@ -677,7 +681,9 @@ function processInstructions(
     const a = stack.pop(),
       b = stack.pop();
     stack.push(`((${U32(b!)} % ${U32(a!)}) >>> 0)`);
-  } else if (['i32.neg', 'f32.neg', 'f64.neg'].includes(instr.TAG)) {
+  } else if (instr.TAG === 'i32.neg') {
+    stack.push(`((-${I32(stack.pop()!)}) | 0)`);
+  } else if (['f32.neg', 'f64.neg'].includes(instr.TAG)) {
     stack.push(`(-${stack.pop()})`);
   } else if (instr.TAG === 'i32.andnot') {
     const a = BIT(stack.pop()!),
@@ -1287,7 +1293,9 @@ ${saveState}${jmp}
         // Now, those are weird and we need to mark everything that uses them
         const outs = [];
         if (i.opts.outTypes.length === 1) outs.push(tmp);
-        else for (let k = 0; k < i.opts.outTypes.length; k++) outs.push(`${tmp}[${k}]`);
+        else
+          for (let k = 0; k < i.opts.outTypes.length; k++)
+            outs.push(opts.jsOutObject && !i.opts.isImport ? `${tmp}.r${k}` : `${tmp}[${k}]`);
         const { line: tailLine, idx, pushes } = eatTail(outs, true);
         line += tailLine;
         flushStack(line, undefined, idx);
@@ -1571,7 +1579,7 @@ ${lines}${ret}
     if (regionOuts.length) {
       const oldOuts = regionOuts.filter((id) => firstProvidePos[id] < pos);
       const newOuts = regionOuts.filter((id) => firstProvidePos[id] >= pos);
-      const decl = newOuts.some((id) => varMutable.has(id) || forcedMutable.has(id))
+      const decl = newOuts.some((id) => varMutable.has(String(id)) || forcedMutable.has(id))
         ? 'let'
         : 'const';
       if (!oldOuts.length) call = `${decl} {${finalOutsBind}} = ${callExpr};`;
@@ -1640,14 +1648,18 @@ ${lines}${ret}
   if (opts.jsStateArray) {
     let locals = inputs.length;
     for (const { count } of fn.locals) locals += count;
-    // Int32Array preserves signed i32 reads; Float64Array keeps mixed numeric state exact.
+    const hasBigInt = stateTypes.some((i) => i === 'i64');
+    // Int32Array preserves signed i32 reads; Float64Array keeps mixed numeric state exact;
+    // plain arrays are required when i64 BigInt values participate in JS state.
     const stateCtor = stateTypes.every((i) => i === 'i32')
       ? 'Int32Array'
       : stateTypes.every((i) => i === 'f32')
         ? 'Float32Array'
         : 'Float64Array';
     // Hoist a unique buffer per generated function.
-    stateOuter = `const ${vName} = new ${stateCtor}(${locals});`;
+    stateOuter = hasBigInt
+      ? `const ${vName} = [${stateTypes.map((t) => (t === 'i64' ? '0n' : '0')).join(', ')}];`
+      : `const ${vName} = new ${stateCtor}(${locals});`;
     // Alias to V inside, then seed params each call
     const init = inputs.map((n: string, i: number) => {
       return `${vName}[${i}] = ${stateValue(i, n)};`;
@@ -1782,14 +1794,19 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
       : `Uint8Array.from(atob('${base64.encode(seg.bytes)}'), char => char.charCodeAt(0))`;
     out += `memory.set(${bytesExpr}, ${seg.offset});\n`;
   }
+  const aligned2 = !modMemory.import && (modMemory.size & 1) === 0;
+  const aligned4 = !modMemory.import && (modMemory.size & 3) === 0;
   if (need('memory_i8')) out += `const memory_i8 = new Int8Array(__buf);\n`;
-  if (need('memory_u16')) out += `const memory_u16 = new Uint16Array(__buf);\n`;
-  if (need('memory_i16')) out += `const memory_i16 = new Int16Array(__buf);\n`;
-  if (need('memory_u32')) out += `const memory_u32 = new Uint32Array(__buf);\n`;
+  if (need('memory_u16'))
+    out += `const memory_u16 = new Uint16Array(__buf${aligned2 ? '' : ', 0, __buf.byteLength >>> 1'});\n`;
+  if (need('memory_i16'))
+    out += `const memory_i16 = new Int16Array(__buf${aligned2 ? '' : ', 0, __buf.byteLength >>> 1'});\n`;
+  if (need('memory_u32'))
+    out += `const memory_u32 = new Uint32Array(__buf${aligned4 ? '' : ', 0, __buf.byteLength >>> 2'});\n`;
   if (need('memory_i32') || needFill)
     out +=
       `const memory_i32 = new Int32Array(__buf` +
-      `${need('memory_i32') ? '' : ', 0, __buf.byteLength >>> 2'});\n`;
+      `${need('memory_i32') && aligned4 ? '' : ', 0, __buf.byteLength >>> 2'});\n`;
   if (need('memory_view')) out += `const memory_view = new DataView(__buf);\n`;
   // Short aligned fills avoid the native bulk-operation overhead. Keep the
   // native fallback for clamped ranges and detached or empty memory views.

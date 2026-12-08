@@ -846,6 +846,105 @@ describe('WASM', () => {
       /exceeds memory size/
     );
   });
+
+  it('encodes start section, table.init immediate order, trunc_sat FC ops, and shared memory maximum=0', () => {
+    // 1. start section must carry a section byte-length prefix and validate in WebAssembly
+    const startBin = wasm.wasmBinary.encode({
+      version: 1,
+      sections: [
+        { TAG: 'types', data: [{ TAG: 'function', data: { inputs: [], outputs: [] } }] },
+        { TAG: 'functions', data: [0n] },
+        { TAG: 'start', data: 0n },
+        { TAG: 'code', data: [{ locals: [], instructions: [{ TAG: 'end', data: undefined }] }] },
+      ],
+    });
+    const decodedStart = wasm.wasmBinary.decode(startBin);
+    deepStrictEqual(decodedStart.sections[2], { TAG: 'start', data: 0n });
+    new WebAssembly.Instance(new WebAssembly.Module(startBin));
+
+    // 2. table.init immediate order is elemidx then tableidx (0xfc, 12, elem, table)
+    const tableInitBin = wasm.wasmBinary.encode({
+      version: 1,
+      sections: [
+        {
+          TAG: 'code',
+          data: [
+            {
+              locals: [],
+              instructions: [
+                { TAG: 'FC', data: { TAG: 'table.init', data: { elem: 3n, table: 7n } } },
+                { TAG: 'end', data: undefined },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const decodedTableInit = wasm.wasmBinary.decode(tableInitBin);
+    deepStrictEqual(decodedTableInit.sections[0].data[0].instructions[0], {
+      TAG: 'FC',
+      data: { TAG: 'table.init', data: { elem: 3n, table: 7n } },
+    });
+    // Check raw opcode byte sequence: 0xfc, 0x0c, 0x03 (elem), 0x07 (table)
+    const idxFc = tableInitBin.indexOf(0xfc);
+    deepStrictEqual(Array.from(tableInitBin.subarray(idxFc, idxFc + 4)), [0xfc, 12, 3, 7]);
+
+    // 3. createWasm wraps *.trunc_sat_* into FC prefix and executes cleanly
+    const truncSatBin = wasm.createWasm({
+      name: 'trunc_sat',
+      memory: { size: 0 },
+      functions: [
+        {
+          name: 'f64ToI32S',
+          inputs: ['f64'],
+          outputs: ['i32'],
+          export: true,
+          locals: [],
+          instructions: [
+            { TAG: 'local.get', data: 0n },
+            { TAG: 'i32.trunc_sat_f64_s', data: undefined } as any,
+            { TAG: 'end', data: undefined },
+          ],
+        },
+        {
+          name: 'f64ToU64',
+          inputs: ['f64'],
+          outputs: ['i64'],
+          export: true,
+          locals: [],
+          instructions: [
+            { TAG: 'local.get', data: 0n },
+            { TAG: 'i64.trunc_sat_f64_u', data: undefined } as any,
+            { TAG: 'end', data: undefined },
+          ],
+        },
+      ],
+    });
+    const truncInst = new WebAssembly.Instance(new WebAssembly.Module(truncSatBin)).exports as any;
+    deepStrictEqual(truncInst.f64ToI32S(NaN), 0);
+    deepStrictEqual(truncInst.f64ToI32S(1e20), 0x7fffffff);
+    deepStrictEqual(truncInst.f64ToI32S(-1e20), -0x80000000);
+    deepStrictEqual(truncInst.f64ToU64(-5), 0n);
+
+    // 4. shared memory allows explicit maximum: 0 when initial is 0, rejects undefined
+    deepStrictEqual(
+      wasm.wasmMemoryOpts({
+        name: 'zero_shared',
+        memory: { size: 0, maximum: 0, shared: true },
+        functions: [],
+      }).opts,
+      { flags: { shared: true, maximum: true }, initial: 0n, maximum: 0n }
+    );
+    throws(
+      () =>
+        wasm.wasmMemoryOpts({
+          name: 'bad_shared',
+          memory: { size: 0, shared: true },
+          functions: [],
+        }),
+      /shared memory without maximum/
+    );
+  });
 });
 
 it.runWhen(import.meta.url);
