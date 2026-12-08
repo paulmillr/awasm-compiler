@@ -826,6 +826,46 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
       if (node.type === 'f32') return fn.op('f32', 'demote_f64', [result]);
       return result;
     }
+    if (bits === 64 && node.kind === 'function') {
+      const fnNode = node;
+      let changed = false;
+      const outputs = [...fnNode.outputs];
+      for (let i = 0; i < outputs.length; i++) {
+        const outIdx = outputs[i];
+        const outNode = fn.ops.get(outIdx);
+        if (outNode && isVirt(outNode)) {
+          const virtNode = as(outNode, 'op');
+          fn.ops.scope(idx, () => {
+            const joined = fn.op(
+              virtNode.type,
+              'join_big',
+              virtNode.args.map((a: NodeIdx) => fn.byIdx(a))
+            );
+            outputs[i] = joined.idx;
+          });
+          changed = true;
+        }
+      }
+      if (changed) fn.ops.set(idx, { ...fnNode, outputs });
+      return;
+    }
+    if (bits === 64 && isOp(node, 'join_big')) return;
+    if (bits === 64 && isOp(node, 'call') && prev.some(Boolean)) {
+      const newArgs = args.map((a, i) => {
+        if (!prev[i]) return a;
+        const an = as(fn.ops.get(a.idx), 'op');
+        return fn.op(an.type, 'join_big', prev[i]!);
+      });
+      return fn.op(node.type, 'call', newArgs, node.opts);
+    }
+    if (bits === 64 && isOp(node, 'nodeOutput') && getLowerType(node.type)) {
+      if (node.opts.loweredU64) return;
+      const low = getLowerType(node.type)!;
+      const raw = fn.op(node.type, 'nodeOutput', args, { ...node.opts, loweredU64: true });
+      const l = fn.op(low, 'low_big', [raw]);
+      const h = fn.op(low, 'high_big', [raw]);
+      return virt(node.type, [l, h]);
+    }
     if (bits === 64 && isOp(node, 'atomic.wait') && prev[2])
       return fn.op(node.type, 'atomic.wait', [args[0], args[1], ...prev[2]], node.opts);
     if (skipNode()) return undefined;
@@ -3615,12 +3655,39 @@ export function lowerU64Arg(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite 
  */
 export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
   // Handle weirdness inside wasm op encoding
-  return (node, args, _idx) => {
+  return (node, args, idx) => {
     if (node.kind !== 'op') return;
     const T = fn.types[node.type] as GetOpsFnOp<any>;
     const size = types.sizeof(node.type);
     const lanes = types.lanesOf(node.type);
     if (types.SIMDType.has(node.type)) {
+      if (node.op === 'splat' && size === 16) {
+        const laneBits = (size / lanes) * 8;
+        const srcIdx = args[0].idx;
+        const src = fn.ops.get(srcIdx);
+        if (
+          isOp(src, 'load') &&
+          !types.SIMDType.has(src.type) &&
+          src.opts.lane === undefined &&
+          !src.opts.swapEndianness &&
+          !src.opts.zeroLoad &&
+          !src.opts.use32x2 &&
+          !src.opts.splatLoad
+        ) {
+          const loadBits = src.opts.size ?? types.sizeof(src.type) * 8;
+          if (loadBits === laneBits) {
+            const users = fn.ops.getUsedBy().get(srcIdx);
+            if (users && users.size === 1 && users.has(idx)) {
+              // Fuse single-use scalar load + splat in place so any weak memory-ordering
+              // edges from subsequent stores remain attached to the fused load node.
+              const opts: Record<string, any> = { ...src.opts, splatLoad: laneBits };
+              delete opts.size;
+              fn.ops.set(srcIdx, { ...src, type: node.type, opts });
+              return fn.byIdx(srcIdx);
+            }
+          }
+        }
+      }
       if (['rotr', 'rotl'].includes(node.op)) {
         const { i32 } = fn.types;
         const [valArg, shiftArg] = args;

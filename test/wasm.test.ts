@@ -734,6 +734,118 @@ describe('WASM', () => {
     deepStrictEqual(jsMod.memory.buffer instanceof SharedArrayBuffer, true);
     deepStrictEqual(jsMod.memory.buffer === sabMem.buffer, true);
   });
+  it('data section', () => {
+    const payloadA = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
+    const payloadB = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x55]);
+    const def = {
+      name: 'data_test',
+      memory: { size: 32, export: true },
+      data: [
+        { offset: 0, bytes: payloadA },
+        { offset: 16, bytes: payloadB },
+      ],
+      functions: [
+        {
+          name: 'load32',
+          export: true,
+          inputs: ['i32'],
+          outputs: ['i32'],
+          locals: [],
+          instructions: [
+            { TAG: 'local.get', data: 0n },
+            { TAG: 'i32.load', data: { align: 0, offset: 0 } },
+            { TAG: 'end' },
+          ],
+        },
+      ],
+    };
+    const bytes = wasm.createWasm(def);
+    const decoded = wasm.wasmBinary.decode(bytes);
+    const dataSec = decoded.sections.find((s) => s.TAG === 'data');
+    deepStrictEqual(dataSec, {
+      TAG: 'data',
+      data: [
+        {
+          TAG: 'active',
+          data: {
+            offset: [
+              { TAG: 'i32.const', data: 0n },
+              { TAG: 'end', data: undefined },
+            ],
+            bytes: payloadA,
+          },
+        },
+        {
+          TAG: 'active',
+          data: {
+            offset: [
+              { TAG: 'i32.const', data: 16n },
+              { TAG: 'end', data: undefined },
+            ],
+            bytes: payloadB,
+          },
+        },
+      ],
+    });
+    // Round-trip encode/decode including passive and activeMem modes
+    const extraData = wasm.wasmBinary.encode({
+      version: 1,
+      sections: [
+        {
+          TAG: 'data',
+          data: [
+            { TAG: 'passive', data: new Uint8Array([1, 2, 3]) },
+            {
+              TAG: 'activeMem',
+              data: {
+                mem: 0n,
+                offset: [
+                  { TAG: 'i32.const', data: 8n },
+                  { TAG: 'end', data: undefined },
+                ],
+                bytes: new Uint8Array([4, 5]),
+              },
+            },
+          ],
+        },
+      ],
+    });
+    deepStrictEqual(wasm.wasmBinary.decode(extraData).sections[0].data, [
+      { TAG: 'passive', data: new Uint8Array([1, 2, 3]) },
+      {
+        TAG: 'activeMem',
+        data: {
+          mem: 0n,
+          offset: [
+            { TAG: 'i32.const', data: 8n },
+            { TAG: 'end', data: undefined },
+          ],
+          bytes: new Uint8Array([4, 5]),
+        },
+      },
+    ]);
+    for (const inst of [
+      js.exec(js.wrapModule(def, js.wrapWASM(def, bytes), {})),
+      js.exec(js.wrapModule(def, js.createJS(def), {})),
+      js.exec(js.wrapModule(def, js.createJS(def, {}, { wasmAsHex: true }), {})),
+    ]) {
+      deepStrictEqual(inst.memory.subarray(0, 4), payloadA);
+      deepStrictEqual(inst.memory.subarray(16, 21), payloadB);
+      deepStrictEqual(inst.load32(0) >>> 0, 0x44332211);
+      deepStrictEqual(inst.load32(16) >>> 0, 0xefbeadde);
+    }
+    // Bounds validation
+    throws(
+      () =>
+        wasm.createWasm({
+          name: 'bad',
+          memory: { size: 4, export: true },
+          data: [{ offset: 2, bytes: new Uint8Array(4) }],
+          functions: [],
+        }),
+      /exceeds memory size/
+    );
+  });
 });
 
 it.runWhen(import.meta.url);

@@ -688,11 +688,18 @@ export class Module<M extends Segs = {}, F extends FnRegistry = {}> {
   }
   mem<Name extends string, Spec extends ArraySpec | StructSpec>(
     name: Name,
-    spec: Spec
+    spec: Spec,
+    init?: Uint8Array
   ): Module<M & { [K in Name]: Spec }, F> {
     checkName(name);
     if ((this as any).memory[name]) throw new Error('array already exists:' + name);
-    (this as any).memory[name] = spec as any;
+    if (init !== undefined) {
+      if (!(init instanceof Uint8Array))
+        throw new TypeError(`"init" expected Uint8Array, got type=${typeof init}`);
+      (this as any).memory[name] = { ...spec, init: new Uint8Array(init) } as any;
+    } else {
+      (this as any).memory[name] = spec as any;
+    }
     return this as any;
   }
   batchMem<Name extends string, Spec extends ArraySpec | StructSpec>(
@@ -740,14 +747,17 @@ export class Module<M extends Segs = {}, F extends FnRegistry = {}> {
     name: Name,
     inputs: In,
     outputs: Out,
-    cb: CB
+    cb: CB,
+    opts?: { export?: boolean }
   ): Module<M, F & { [P in Name]: FnDef<In, ReturnType<CB>> }> {
     checkFnName(name);
     aarray(inputs, 'inputs');
     if (typeof cb !== 'function')
       throw new TypeError(`"cb" expected function, got type=${typeof cb}`);
+    if (opts !== undefined && (typeof opts !== 'object' || opts === null))
+      throw new TypeError(`"opts" expected object, got type=${typeof opts}`);
     if (this.functions[name]) throw new Error('function already exists:' + name);
-    this.functions[name] = { inputs, outputs, cb } as any;
+    this.functions[name] = { inputs, outputs, cb, export: opts?.export !== false } as any;
     return this as any;
   }
   /*

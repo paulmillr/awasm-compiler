@@ -1107,6 +1107,7 @@ export function toRuntime(
   const typeMod = typeModFn();
   // Memory
   const memory: Record<any, any> = {};
+  const data: { offset: number; bytes: Uint8Array }[] = [];
   // Runtime is scalar interpretation, not compiled SIMD/threads output;
   // batch callbacks run with lanes=1.
   const BATCH_SIZE = 1;
@@ -1117,15 +1118,23 @@ export function toRuntime(
       const spec = def.opts.batch ? (array as any)(def, {}, BATCH_SIZE) : def;
       const { pos, opts, pre } = allocateMemSpec(memPos, spec);
       memory[name] = { ...opts, pre };
+      if (def.init !== undefined) {
+        if (def.init.length > opts.size)
+          throw new RangeError(
+            `memory "${name}" init length ${def.init.length} exceeds segment size ${opts.size}`
+          );
+        if (def.init.length > 0) data.push({ offset: opts.pos, bytes: def.init });
+      }
       memPos = pos;
     }
   }
   const memoryU8 = new Uint8Array(memPos);
+  for (const seg of data) memoryU8.set(seg.bytes, seg.offset);
   const functions: any = {};
   const exports: any = {};
   const scope = genScope(typeMod, mod, memoryU8, memory);
   for (const name in mod.functions) {
-    const { inputs, cb, batch, import: isImport } = mod.functions[name];
+    const { inputs, cb, batch, import: isImport, export: fnExport } = mod.functions[name];
     if (isImport) {
       functions[name] = (...args: any[]) => {
         if (!cb) throw new Error(`runtime import missing callback: ${name}`);
@@ -1150,7 +1159,7 @@ export function toRuntime(
         return Array.isArray(res) && res.length === 1 ? res[0] : res;
       };
     }
-    if (!isImport) exports[name] = functions[name];
+    if (!isImport && fnExport !== false) exports[name] = functions[name];
     (scope.functions as any)[name] = {
       call: (...args: any[]) => {
         const res = functions[name](...args);

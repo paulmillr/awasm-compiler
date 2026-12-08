@@ -223,7 +223,7 @@ const wrapped = (src: string) => !!(exprShape(src) & 1);
 
 const unwrap = (src: string) => {
   let res = src;
-  for (; wrapped(res);) res = res.slice(1, -1);
+  for (; wrapped(res); ) res = res.slice(1, -1);
   return res;
 };
 
@@ -537,6 +537,10 @@ function processInstructions(
     stack.push(`Number((BigInt(${stack.pop()}) >> BigInt(32)) & BigInt(0xffffffff))`);
   } else if (instr.TAG === 'i32.low_big') {
     stack.push(`Number(BigInt(${stack.pop()}) & BigInt(0xffffffff))`);
+  } else if (instr.TAG === 'i64.join_big') {
+    const h = stack.pop()!;
+    const l = stack.pop()!;
+    stack.push(`((BigInt((${h}) | 0) << BigInt(32)) | BigInt((${l}) >>> 0))`);
   } else if (instr.TAG === 'i64.extend_i32_u') {
     stack.push(`BigInt(${stack.pop()} >>> 0)`);
   } else if (instr.TAG === 'i64.extend_i32_s') {
@@ -1696,6 +1700,25 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
     .filter((f) => !f.import)
     .map((fn) => generateInstructions(fixInstructions(fn), opts, true, stateArrayIdx++))
     .join('\n');
+  const data: { offset: number; bytes: Uint8Array }[] = [];
+  if (mod.data !== undefined) {
+    aarray(mod.data, 'mod.data');
+    for (const seg of mod.data) {
+      if (!P.utils.isPlainObject(seg))
+        throw new TypeError(`"mod.data[]" expected object, got type=${typeof seg}`);
+      if (!Number.isSafeInteger(seg.offset) || seg.offset < 0)
+        throw new RangeError(
+          `data segment offset must be non-negative safe integer: ${seg.offset}`
+        );
+      if (!(seg.bytes instanceof Uint8Array))
+        throw new TypeError(`data segment bytes expected Uint8Array, got type=${typeof seg.bytes}`);
+      if (seg.offset + seg.bytes.length > modMemory.size)
+        throw new RangeError(
+          `data segment [${seg.offset}, ${seg.offset + seg.bytes.length}) exceeds memory size ${modMemory.size}`
+        );
+      if (seg.bytes.length) data.push(seg);
+    }
+  }
   const need = (name: string) => new RegExp(`\\b${name}\\b`).test(fnBody);
   const needFill = need('__awasm_fill');
   const needEnv = !!modMemory.import || mod.functions.some((f) => f.import);
@@ -1707,7 +1730,13 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
   out += `if (!(__buf instanceof ${bufType})) throw new Error('wrong buffer');\n`;
   // Internal stuff
   out += '\n';
-  if (need('memory') || needFill) out += `const memory = new Uint8Array(__buf);\n`;
+  if (need('memory') || needFill || data.length) out += `const memory = new Uint8Array(__buf);\n`;
+  for (const seg of data) {
+    const bytesExpr = opts.wasmAsHex
+      ? `Uint8Array.from(\`\n${hexLiteral(seg.bytes)}\n\`.match(/[0-9a-f]{2}/g), (i) => parseInt(i, 16))`
+      : `Uint8Array.from(atob('${base64.encode(seg.bytes)}'), char => char.charCodeAt(0))`;
+    out += `memory.set(${bytesExpr}, ${seg.offset});\n`;
+  }
   if (need('memory_i8')) out += `const memory_i8 = new Int8Array(__buf);\n`;
   if (need('memory_u16')) out += `const memory_u16 = new Uint16Array(__buf);\n`;
   if (need('memory_i16')) out += `const memory_i16 = new Int16Array(__buf);\n`;

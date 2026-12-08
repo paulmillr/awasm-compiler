@@ -19,7 +19,7 @@ import {
 import * as utils from '../src/utils.ts';
 import { concatBytes } from '../src/utils.ts';
 import * as wasm from '../src/wasm.ts';
-import { testBoth, testBothOpts } from './utils.ts';
+import { getRuntimeTypeMod, testBoth, testBothOpts } from './utils.ts';
 export const runtimeTypes = genRuntimeTypes();
 
 const CODERS = {
@@ -9477,6 +9477,200 @@ describe('Review regressions', () => {
       () => new Module('reserved').batchFn('segments', { lanes: 1 }, [], () => {}),
       /reserved.*segments/
     );
+  });
+
+  it('batchFn with lanes=1 under useSIMD skips redundant tail loop', () => {
+    const mod = new Module('batch_lane1')
+      .mem('out', array('u32', {}, 8))
+      .batchFn('fill', { lanes: 1 }, ['u32'], (f, lanes, pos, val) => {
+        const T = f.getType('u32', lanes);
+        f.memory.out.lanes(lanes)[pos].set(T.add(T.fromN('u32', val), T.fromN('u32', pos)));
+      });
+    const lowered = toMod(mod, { useSIMD: true });
+    const fn = lowered.wasmMod.functions.find((f) => f.name === 'fill')!;
+    const loops = fn.instructions!.filter((i) => i.TAG === 'loop').length;
+    const rems = fn.instructions!.filter((i) => i.TAG === 'i32.rem_u').length;
+    deepStrictEqual({ loops, rems }, { loops: 1, rems: 0 });
+    for (const compile of [toWasm, toJs]) {
+      const inst = exec(compile(mod, { useSIMD: true }));
+      inst.fill(1, 5, 10);
+      deepStrictEqual(utils.u32(inst.segments.out), new Uint32Array([0, 11, 12, 13, 14, 15, 0, 0]));
+    }
+  });
+
+  it('private functions with export: false are internal only across all targets', () => {
+    const mod = new Module('private_fn')
+      .fn(
+        '_helper',
+        ['u32'],
+        'u32',
+        (f, x) => f.types.u32.add(f.types.u32.mul(x, f.types.u32.const(3)), f.types.u32.const(1)),
+        { export: false }
+      )
+      .fn('pub', ['u32'], 'u32', (f, x) => f.functions._helper.call(x));
+    const wasmWrapped = toWasm(mod);
+    const jsWrapped = toJs(mod);
+    deepStrictEqual(wasmWrapped.modFnType.includes('_helper'), false);
+    deepStrictEqual(wasmWrapped.modFnType.includes('pub('), true);
+    deepStrictEqual(jsWrapped.modFnType.includes('_helper'), false);
+    const wasmInst = exec(wasmWrapped);
+    const jsInst = exec(jsWrapped);
+    const rtInst = toRuntime(getRuntimeTypeMod, mod)();
+    for (const inst of [wasmInst, jsInst, rtInst]) {
+      deepStrictEqual('_helper' in inst, false);
+      deepStrictEqual(inst.pub(7), 22);
+    }
+  });
+
+  it('64-bit args, returns, and internal calls match between toJs and toWasm', () => {
+    const mod = new Module('u64_js_abi')
+      .fn('unused', ['u64', 'u64'], 'u64', (_f, a, _b) => a)
+      .fn('pair', ['u64', 'u64'], ['u64', 'u64'], (f, a, b) => [
+        f.types.u64.add(a, b),
+        f.types.u64.xor(a, b),
+      ])
+      .fn('caller', ['u64', 'u64'], 'u64', (f, a, b) => {
+        const [s, x] = f.functions.pair.call(a, b);
+        return f.types.u64.add(s, x);
+      })
+      .fn('signed', ['i64', 'i64'], 'i64', (f, a, b) => f.types.i64.sub(a, b));
+    const wasmInst = exec(toWasm(mod));
+    const jsInst = exec(toJs(mod));
+    const cases: [bigint, bigint][] = [
+      [0n, 0n],
+      [123n, 456n],
+      [0xf23456789abcdef0n, 0n],
+      [0xf23456789abcdef0n, 0x8000000000000001n],
+      [-1n, 1n],
+    ];
+    for (const [a, b] of cases) {
+      deepStrictEqual(jsInst.unused(a, b), wasmInst.unused(a, b));
+      deepStrictEqual(jsInst.pair(a, b), wasmInst.pair(a, b));
+      deepStrictEqual(jsInst.caller(a, b), wasmInst.caller(a, b));
+      deepStrictEqual(jsInst.signed(a, b), wasmInst.signed(a, b));
+    }
+  });
+
+  it('Module.mem initializes static memory across wasm, js, runtime, and shared memory', () => {
+    const kBytes = new Uint8Array(
+      new Uint32Array([0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5]).buffer
+    );
+    const mod = new Module('static_mem')
+      .mem('scratch', array('u8', {}, 5))
+      .mem('k', array('u32', {}, 4), kBytes)
+      .fn('getK', ['u32'], 'u32', (f, i) => f.memory.k[i].get());
+    // Mutating caller buffer after .mem() must not affect compiled module
+    const expected = new Uint32Array([0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5]);
+    const copy = new Uint8Array(kBytes);
+    kBytes.fill(0);
+    const wasmInst = exec(toWasm(mod));
+    const jsInst = exec(toJs(mod));
+    const jsHexInst = exec(toJs(mod, { wasmAsHex: true }));
+    const rtInst = toRuntime(getRuntimeTypeMod, mod)();
+    for (const inst of [wasmInst, jsInst, jsHexInst]) {
+      deepStrictEqual(inst.segments.k, copy);
+      for (let i = 0; i < 4; i++) deepStrictEqual(inst.getK(i) >>> 0, expected[i]);
+    }
+    for (let i = 0; i < 4; i++) deepStrictEqual(rtInst.getK(i) >>> 0, expected[i]);
+    // Shared imported memory (WebAssembly Threads) also initializes active data segment
+    const sab = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const lowered = toMod(mod, { importMemory: true });
+    lowered.wasmMod.memory!.shared = true;
+    lowered.wasmMod.memory!.maximum = 65536;
+    const sharedWasm = wasm.createWasm(lowered.wasmMod);
+    const sharedInst = exec(
+      wrapModule(
+        lowered.wasmMod,
+        wrapWASM(lowered.wasmMod, sharedWasm, lowered.importEmbed),
+        lowered.memory,
+        lowered.importEmbed
+      ),
+      { env: { _memory: sab } }
+    );
+    for (let i = 0; i < 4; i++) deepStrictEqual(sharedInst.getK(i) >>> 0, expected[i]);
+    // Reject init larger than segment
+    throws(
+      () => toMod(new Module('too_big').mem('k', array('u8', {}, 2), new Uint8Array(4))),
+      /exceeds segment size/
+    );
+  });
+
+  it('fuses scalar load + splat into v128.load{8,16,32,64}_splat', () => {
+    const mod = new Module('load_splat')
+      .mem('b8', array('u8', {}, 4))
+      .mem('b16', array('u16', {}, 4))
+      .mem('b32', array('u32', {}, 4))
+      .mem('b64', array('u64', {}, 4))
+      .mem('out8', array('u8x16', {}, 1))
+      .mem('out16', array('u16x8', {}, 1))
+      .mem('out32', array('u32x4', {}, 1))
+      .mem('out64', array('u64x2', {}, 1))
+      .fn('splat8', ['u32'], 'void', (f, i) => {
+        f.memory.out8[0].set(f.types.u8x16.splat(f.memory.b8[i].get()));
+      })
+      .fn('splat16', ['u32'], 'void', (f, i) => {
+        f.memory.out16[0].set(f.types.u16x8.splat(f.memory.b16[i].get()));
+      })
+      .fn('splat32', ['u32'], 'void', (f, i) => {
+        f.memory.out32[0].set(f.types.u32x4.splat(f.memory.b32[i].get()));
+      })
+      .fn('splat64', ['u32'], 'void', (f, i) => {
+        f.memory.out64[0].set(f.types.u64x2.splat(f.memory.b64[i].get()));
+      })
+      .fn('splatThenOverwrite', ['u32'], 'void', (f, v) => {
+        const vec = f.types.u32x4.splat(f.memory.b32[0].get());
+        f.memory.b32[0].set(v);
+        f.memory.out32[0].set(vec);
+      })
+      .fn('multiUse', ['u32'], 'u32', (f, i) => {
+        const s = f.memory.b32[i].get();
+        f.memory.out32[0].set(f.types.u32x4.splat(s));
+        return f.types.u32.add(s, f.types.u32.const(1));
+      });
+    const lowered = toMod(mod, { useSIMD: true, lowerWasm: true, optimize: true });
+    const hasTag = (name: string, tag: string) =>
+      lowered.wasmMod.functions
+        .find((f) => f.name === name)!
+        .instructions!.some((i) => i.TAG === tag);
+    deepStrictEqual(hasTag('splat8', 'v128.load8_splat'), true);
+    deepStrictEqual(hasTag('splat16', 'v128.load16_splat'), true);
+    deepStrictEqual(hasTag('splat32', 'v128.load32_splat'), true);
+    deepStrictEqual(hasTag('splat64', 'v128.load64_splat'), true);
+    deepStrictEqual(hasTag('splatThenOverwrite', 'v128.load32_splat'), true);
+    deepStrictEqual(hasTag('multiUse', 'v128.load32_splat'), false);
+    const inst = exec(toWasm(mod, { useSIMD: true }));
+    inst.segments.b8.set([0x11, 0x22, 0x33, 0x44]);
+    new Uint16Array(inst.segments.b16.buffer, inst.segments.b16.byteOffset, 4).set([
+      0x1122, 0x3344, 0x5566, 0x7788,
+    ]);
+    utils.u32(inst.segments.b32).set([0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00]);
+    new BigUint64Array(inst.segments.b64.buffer, inst.segments.b64.byteOffset, 4).set([
+      0x0123456789abcdefn,
+      0xfedcba9876543210n,
+      0x1111222233334444n,
+      0x5555666677778888n,
+    ]);
+    inst.splat8(2);
+    inst.splat16(1);
+    inst.splat32(3);
+    inst.splat64(1);
+    deepStrictEqual(inst.segments.out8, new Uint8Array(16).fill(0x33));
+    deepStrictEqual(
+      new Uint16Array(inst.segments.out16.buffer, inst.segments.out16.byteOffset, 8),
+      new Uint16Array(8).fill(0x3344)
+    );
+    deepStrictEqual(utils.u32(inst.segments.out32), new Uint32Array(4).fill(0xddeeff00));
+    deepStrictEqual(
+      new BigUint64Array(inst.segments.out64.buffer, inst.segments.out64.byteOffset, 2),
+      new BigUint64Array([0xfedcba9876543210n, 0xfedcba9876543210n])
+    );
+    // Ordering: splat must read original b32[0] before overwrite
+    inst.splatThenOverwrite(0xaaaaaaaa);
+    deepStrictEqual(utils.u32(inst.segments.out32), new Uint32Array(4).fill(0x11223344));
+    deepStrictEqual(utils.u32(inst.segments.b32)[0], 0xaaaaaaaa);
+    // Multi-use scalar load remains valid for both scalar return and splat
+    deepStrictEqual(inst.multiUse(1) >>> 0, 0x55667789);
+    deepStrictEqual(utils.u32(inst.segments.out32), new Uint32Array(4).fill(0x55667788));
   });
 });
 
