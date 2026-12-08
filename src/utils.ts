@@ -101,7 +101,9 @@ export function createView(arr: TArg<TypedArray>): DataView {
  * ```
  */
 export function wasmAlign(addr: number): number {
-  const lsb = addr & -addr;
+  const u = addr >>> 0;
+  if (u === 0) return addr >= 0 && Number.isSafeInteger(addr) ? 31 : 0;
+  const lsb = u & -u;
   return Math.clz32(lsb) ^ 31;
 }
 
@@ -1484,6 +1486,7 @@ export class TreeDAG<T> {
     res.usedBy = deepClone(this.usedBy);
     res.usedWeak = deepClone(this.usedWeak);
     res.addCache = deepClone(this.addCache);
+    res.dirtyScopes = deepClone(this.dirtyScopes);
     res.dirtyAddScopes = deepClone(this.dirtyAddScopes);
     res.toposortType = this.toposortType;
     return res;
@@ -1653,6 +1656,10 @@ export class TreeDAG<T> {
         const { path: edgePath } = Path.decode(e);
         if (edgePath.length > nodePath.length)
           throw new Error(`TreeDAG.check edge(${e}) to child from ${idx}`);
+        for (let i = 0; i < edgePath.length - 1; i++) {
+          if (edgePath[i] !== nodePath[i])
+            throw new Error(`TreeDAG.check edge(${e}) across sibling scopes from ${idx}`);
+        }
       }
     });
     if (this.debug) this.checkUsed();
@@ -1722,7 +1729,11 @@ export class TreeDAG<T> {
         //console.log('REMOVED', idx, owners);
       }
       if (!changed && removed.size && toFix.size) {
-        for (let idx of toFix) this.opts.mapEdges(this, this.get(idx), EMPTY_MAP, true);
+        for (let idx of toFix) {
+          if (removed.has(idx)) continue;
+          this.opts.mapEdges(this, this.get(idx), EMPTY_MAP, true);
+          this.invalidateEdgeCaches(idx);
+        }
       }
       return changed;
     });
@@ -2102,61 +2113,64 @@ export class TreeDAG<T> {
     _debug = false,
     check?: () => void
   ): boolean {
-    return retryIfChanged(() => {
-      let changed = true;
-      while (changed) {
-        for (const k in cbs) {
-          const res = retryIfChanged(() => {
-            let changed = false;
-            if (this.debug) {
-              console.error('rewrite/RETRY', k);
-              console.error('rewrite/BEFORE REWRITE', k, this.format());
-            }
-            this.iter((node, idx) => {
-              const prevEdges = this.opts.getEdges(node, idx);
-              const res = cbs[k](node, idx);
-              if (res === undefined) {
-                return;
-              }
-              if (typeof res !== 'string') throw new Error(`rewrite: wrong replace idx=${res}`);
-              changed = true;
-              //console.log('rewrite/ewritten', idx, '->', res);
-              if (res === idx) {
-                this.onRemove(idx, undefined, prevEdges);
-                this.onAdd(idx, this.get(idx));
-                return; // same node, but changed
-              }
-              const newNode = this.get(res);
-              if (this.isSubgraph(newNode) || this.isSubgraph(node))
-                throw new Error('rewrite: replace by subgraph not supported');
-              this.mapEdges(new Map([[idx, res]])); // in case somebody used that node before (if we returning existing node)
-              this.remove(idx);
-            }, root);
-            if (changed) {
-              if (this.debug) {
-                console.log('rewrite/AFTER REWRITE (before clean)', k, this.format());
-              }
-              this.cleanup();
-              if (this.debug) {
-                console.log('rewrite/AFTER REWRITE', k, this.format());
-              }
-              if (check) {
-                this.checkUsed();
-                check();
-              }
-            }
-
-            return changed;
-          });
-          changed = res;
+    let overallChanged = false;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const k in cbs) {
+        const res = retryIfChanged(() => {
+          let changed = false;
           if (this.debug) {
-            console.log('rewrite/op', k, changed);
+            console.error('rewrite/RETRY', k);
+            console.error('rewrite/BEFORE REWRITE', k, this.format());
           }
+          this.iter((node, idx) => {
+            const prevEdges = this.opts.getEdges(node, idx);
+            const res = cbs[k](node, idx);
+            if (res === undefined) {
+              return;
+            }
+            if (typeof res !== 'string') throw new Error(`rewrite: wrong replace idx=${res}`);
+            changed = true;
+            //console.log('rewrite/ewritten', idx, '->', res);
+            if (res === idx) {
+              this.onRemove(idx, undefined, prevEdges);
+              this.onAdd(idx, this.get(idx));
+              return; // same node, but changed
+            }
+            const newNode = this.get(res);
+            if (this.isSubgraph(newNode) || this.isSubgraph(node))
+              throw new Error('rewrite: replace by subgraph not supported');
+            this.mapEdges(new Map([[idx, res]])); // in case somebody used that node before (if we returning existing node)
+            this.remove(idx);
+          }, root);
+          if (changed) {
+            if (this.debug) {
+              console.log('rewrite/AFTER REWRITE (before clean)', k, this.format());
+            }
+            this.cleanup();
+            if (this.debug) {
+              console.log('rewrite/AFTER REWRITE', k, this.format());
+            }
+            if (check) {
+              this.checkUsed();
+              check();
+            }
+          }
+
+          return changed;
+        });
+        if (res) {
+          changed = true;
+          overallChanged = true;
+        }
+        if (this.debug) {
+          console.log('rewrite/op', k, res);
         }
       }
-      this.cleanup();
-      return false;
-    });
+    }
+    this.cleanup();
+    return overallChanged;
   }
 }
 

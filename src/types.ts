@@ -664,7 +664,7 @@ export const SIMDUtils: SIMDUtilsAPI = /* @__PURE__ */ utils.deepFreeze({
       odd: [1, 3, 5, 7, 9, 11, 13, 15],
       interleave: { low: [0, 8, 1, 9, 2, 10, 3, 11], high: [4, 12, 5, 13, 6, 14, 7, 15] },
       transpose: { even: [0, 8, 2, 10, 4, 12, 6, 14], odd: [1, 9, 3, 11, 5, 13, 7, 15] },
-      reverse: [3, 2, 1, 0, 7, 6, 5, 4],
+      reverse: [7, 6, 5, 4, 3, 2, 1, 0],
       reverseBytes: [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14],
     },
     '8x16': {
@@ -879,15 +879,20 @@ function genType<T extends TypeName>(fn: ModuleGraph, name: T): GetOpsFnOp<T> {
     },
     laneOffsets: (offset?: number) => res['const'](0 + (offset || 0)),
     select: (cond: FnOp, a: FnOp, b: FnOp) => {
-      const condNode = fn.ops.get(cond.idx);
-      if (condNode.kind !== 'op') throw new Error('wrong condNode');
-      if (SIMDType.has(name) && normSignedness(name) === normSignedness(condNode.type)) {
+      const condType = nodeRetType(fn, cond);
+      if (
+        SIMDType.has(name) &&
+        SIMDType.has(condType) &&
+        (condType === maskType(name) ||
+          (lanesOf(name) === lanesOf(condType) && sizeof(name) === sizeof(condType)))
+      ) {
         return fn.op(name, 'bitselect', [a, b, cond]);
       }
       // these will be like u64.eq(something), which returns i32 which we can use in normal select
       return fn.op(name, 'select', [a, b, cond]);
     },
     swapEndianness: (lhs: FnOp) => {
+      if (BigIntType.has(name)) return fn.op(name, 'swapEndianness', [lhs]);
       if (SIMDType.has(name)) {
         if (Width8.has(name)) return lhs;
         if (Width16.has(name))
@@ -958,7 +963,7 @@ function genType<T extends TypeName>(fn: ModuleGraph, name: T): GetOpsFnOp<T> {
       laneOffsets: (offset?: number) => {
         let vals = utils.seq(lanes);
         if (offset !== undefined) vals = vals.map((i) => i + offset);
-        if (name.includes('i64') || name.includes('u64')) vals = vals.map(BigInt) as any;
+        if (name.includes('i64') || name.includes('u64') || isBig) vals = vals.map(BigInt) as any;
         const value = coder.encode(vals);
         return fn.op(name, 'const', [], { value, type: name });
       },
@@ -1148,8 +1153,7 @@ function convert(
   ) {
     if (Array.isArray(value)) throw new Error('not implemented');
     const sign = toType.startsWith('i') ? '_s' : '_u';
-    const resultType = toType.includes('64') ? 'i64' : 'i32';
-    return [f.op(resultType, `trunc_${fromType}${sign}`, [value])];
+    return [f.op(toType, `trunc_${fromType}${sign}`, [value])];
   } else if (
     (fromType === 'i32' || fromType === 'u32' || fromType === 'i64' || fromType === 'u64') &&
     (toType === 'f32' || toType === 'f64')
@@ -1203,8 +1207,8 @@ function convert(
     const zero = u32x4.const(0);
     if (Array.isArray(value)) throw new Error('not supported');
     return [
-      u32x4.shuffleLanes(value, zero, [0, 2, 4, 4]),
-      u32x4.shuffleLanes(value, zero, [1, 3, 4, 4]),
+      f.op(toType, 'shuffle', [value, zero], { pattern: SIMDUtils.shuffleLanes(4, [0, 2, 4, 4], 32) }),
+      f.op(toType, 'shuffle', [value, zero], { pattern: SIMDUtils.shuffleLanes(4, [1, 3, 4, 4], 32) }),
     ];
   } else if (
     (fromType === 'u64x4' || fromType === 'i64x4') &&
@@ -1275,8 +1279,8 @@ function convert(
     (fromType === 'u64' && toType === 'i64x2')
   ) {
     const sType = toType.split('x')[0] as TypeName;
-    const x = convert(f, fromType, sType, value as FnOp)[0];
-    return convert(f, sType, toType, x);
+    const x = convert(f, fromType, sType, value);
+    return convert(f, sType, toType, Array.isArray(value) ? x : x[0]);
   } else if ((fromType === 'i32' && toType === 'u64') || (fromType === 'u32' && toType === 'i64')) {
     // TODO: just normalize signedness?
     const sType = (
@@ -1426,8 +1430,11 @@ function genSIMDMask<T extends TypeName>(f: ModuleGraph, typeName: T): GetOpsFnO
     maskCount: count,
     shuffleLanes: (lhs: FnOp, rhs: FnOp, pattern: number[]) => {
       utils.aarray(pattern, 'pattern');
+      if (pattern.length !== count)
+        throw new Error(`pattern length mismatch: got ${pattern.length}, expected ${count}`);
       for (const i of pattern)
-        if (i < 0 || i >= 2 * count) throw new Error(`pattern OOB: ${i} not in [0, ${2 * count})`);
+        if (!Number.isSafeInteger(i) || i < 0 || i >= 2 * count)
+          throw new Error(`pattern OOB: ${i} not in [0, ${2 * count})`);
       const res = pattern.map((i) => Math.floor(i / count) * innerLanes + (i % count));
       while (res.length < innerLanes) res.push(0); // pad to exact
       return f.op(typeName, 'shuffle', [lhs, rhs], {

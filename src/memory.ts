@@ -7,6 +7,7 @@ import {
   IntType,
   SIMDType,
   ScalarType,
+  SignedType,
   UnsignedType,
   lanesOf,
   minSimdType,
@@ -481,10 +482,16 @@ export const PosExpr: PosExprAPI = /* @__PURE__ */ deepFreeze({
     const ctzPow2 = (n: number): number => (n === 0 ? 32 : wasmAlign(n)); // treat 0 as +∞ (i.e., no restriction); 32 is safe sentinel for min()
     const ctzMul = (m: MulExpr) => {
       if (typeof m === 'number') return ctzPow2(m);
-      if (!Array.isArray(m)) return 32;
+      if (!Array.isArray(m)) return 0;
       let min = 32;
-      for (const fct of m) if (typeof fct === 'number') min = Math.min(min, ctzPow2(fct));
-      return min;
+      let hasNum = false;
+      for (const fct of m) {
+        if (typeof fct === 'number') {
+          hasNum = true;
+          min = Math.min(min, ctzPow2(fct));
+        }
+      }
+      return hasNum ? min : 0;
     };
     // no symbolic form -> constant
     if (!PosExpr.isExpr(pos)) return { pos, align: ctzPow2(pos) };
@@ -553,7 +560,8 @@ function byteView(
 ): View {
   // NOTE: we allow view to go into padding
   const tail = region.size % byteSize;
-  if (tail && tail > region.paddedSize - region.size)
+  const need = tail ? byteSize - tail : 0;
+  if (need > region.paddedSize - region.size)
     throw new Error('not enough padding to cast byteView');
   let count;
   let paddedSize;
@@ -598,10 +606,17 @@ function rangeView(
   if (pos !== undefined && typeof pos !== 'number' && len === undefined)
     throw new Error('range: symbolic pos without range');
   if (pos === undefined) pos = 0;
+  if (typeof pos === 'number' && (!Number.isSafeInteger(pos) || pos < 0))
+    throw new Error(`rangeView: invalid pos: ${pos}`);
+  if (len !== undefined && typeof len === 'number' && (!Number.isSafeInteger(len) || len < 0))
+    throw new Error(`rangeView: invalid len: ${len}`);
   if (len === undefined) {
     len = region.spec.sizes[0];
     if (typeof len !== 'number') throw new Error('symbolic length');
-    if (typeof pos === 'number') len -= pos;
+    if (typeof pos === 'number') {
+      if (pos > len) throw new Error(`rangeView: out-of-bounds: ${pos} > ${len}`);
+      len -= pos;
+    }
   }
   if (typeof pos === 'number' && typeof len === 'number' && pos + len > region.spec.sizes[0]) {
     throw new Error(`rangeView: out-of-bounds: ${pos + len} > ${region.spec.sizes[0]}`);
@@ -1095,6 +1110,10 @@ export function memOps(
             src: lanes === 1 ? undefined : acc.idx,
           });
         }
+        if (lanes !== 1 && SignedType.has(type) && size !== undefined && size < bitWidth) {
+          const shift = bitWidth - size;
+          acc = T.shr(T.shl(acc, shift), shift);
+        }
         return acc;
       },
       store: (value: FnOp) => {
@@ -1115,6 +1134,31 @@ export function memOps(
   }
 
   const atomicOp = (type: TypeName, op: string, width: 1 | 2 | 4 | undefined, ...args: FnOp[]) => {
+    if (op === 'fence') {
+      const fRoot = f.getCurFn().node;
+      const strong: string[] = [];
+      const weak: string[] = [];
+      const memNames = new Set([
+        ...Object.keys((f.ops.root as any).memory || {}),
+        ...Object.keys(fRoot.memOps),
+      ]);
+      for (const segName of memNames) {
+        if (!fRoot.memOps[segName]) fRoot.memOps[segName] = { reads: [] };
+        const ms = fRoot.memOps[segName];
+        if (ms.write !== undefined) strong.push(ms.write);
+        for (const r of ms.reads) weak.push(f.ops.weak(r));
+      }
+      const res = f.op('i32', 'atomic.fence', [], {
+        strong,
+        weak,
+        isMut: true,
+      });
+      for (const segName of memNames) {
+        fRoot.memOps[segName].write = res.idx;
+        fRoot.memOps[segName].reads = [];
+      }
+      return res;
+    }
     const o = memOpts(name, pos);
     let opName = `atomic.${op}`;
     if (width !== undefined) {
@@ -1329,7 +1373,7 @@ export function memOps(
       // Interleave
       Object.assign(res, {
         get(): FnOp[] {
-          const curAlign = Math.min(align, wasmAlign(vecTypeSize));
+          const curAlign = Math.min(...offsets.map((o) => o.align), wasmAlign(vecTypeSize));
           const vecCount = Math.floor(region.count! / lanes);
           let vecRes: FnOp[] = [];
           for (const offset of offsets) {
@@ -1356,7 +1400,7 @@ export function memOps(
           const vecCount = Math.floor(region.count! / lanes);
           let vecRes = values.slice(0, vecCount * lanes);
           if (vecRes.length) vecRes = vT.deinterleave(vecRes);
-          const curAlign = Math.min(align, wasmAlign(vecTypeSize));
+          const curAlign = Math.min(...offsets.map((o) => o.align), wasmAlign(vecTypeSize));
           for (let i = 0, p = 0; i < lanes; i++) {
             const offset = offsets[i];
             let curPos = offset.pos;
@@ -1377,11 +1421,15 @@ export function memOps(
       Object.assign(res, {
         get(): FnOp[] {
           const res = [];
+          const scalarAlign = Math.min(align, wasmAlign(typeSize!));
           const curAlign = Math.min(align, wasmAlign(vecTypeSize));
-          const vecCount = Math.ceil(region.count! / lanes);
+          const ceilVecs = Math.ceil(region.count! / lanes);
+          const canOverread =
+            typeof region.paddedSize === 'number' && ceilVecs * vecTypeSize <= region.paddedSize;
+          const fullVecs = canOverread ? ceilVecs : Math.floor(region.count! / lanes);
           const vecRes = [];
           let curPos = pos;
-          for (let i = 0; i < vecCount; i++) {
+          for (let i = 0; i < fullVecs; i++) {
             let elm = load(vecTypeName, curPos, { align: curAlign });
             vecRes.push(vT.swapEndianness(elm));
             curPos = addPos(curPos, vecTypeSize);
@@ -1391,6 +1439,11 @@ export function memOps(
               res.push(vT.extractLane(i, j));
               if (res.length === region.count) break;
             }
+          }
+          for (let i = res.length; i < region.count!; i++) {
+            const elm = load(type, curPos, { align: scalarAlign });
+            res.push(T.swapEndianness(elm));
+            curPos = addPos(curPos, typeSize!);
           }
           return res;
         },

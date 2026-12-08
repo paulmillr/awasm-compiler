@@ -416,6 +416,90 @@ describe('Utils', () => {
 `
       );
     });
+    it('rewrite fixpoint, removeUnused chained dead, clone dirtyScopes, and sibling scope check', () => {
+      // 1. rewrite converges when pass A changes and pass B does not, and returns true
+      const g = new utils.TreeDAG({ kind: 'module', name: 'rw', nodes: [], outputs: ['0'] }, dagOpts);
+      const fn = g.add({ kind: 'function', name: 'f', inputs: [], outputs: [], nodes: [] });
+      g.enter(fn);
+      const n0 = g.add({ type: 'u32', op: 'const', opts: { value: 2 } });
+      g.get(fn).outputs = [n0];
+      g.exit();
+      let passBRuns = 0;
+      const changed = g.rewrite({
+        dec: (node, idx) => {
+          if (node.op === 'const' && node.opts.value > 0) {
+            node.opts.value -= 1;
+            return idx;
+          }
+        },
+        noop: () => {
+          passBRuns++;
+        },
+      });
+      deepStrictEqual(changed, true);
+      deepStrictEqual(g.get(n0).opts.value, 0);
+      deepStrictEqual(passBRuns > 0, true);
+      deepStrictEqual(
+        g.rewrite({
+          noop: () => undefined,
+        }),
+        false
+      );
+
+      // 2. removeUnused skips already-removed nodes in toFix (chained weak refs)
+      const g2 = new utils.TreeDAG({ kind: 'module', name: 'ru', nodes: [], outputs: ['0'] }, dagOpts);
+      const fn2 = g2.add({ kind: 'function', name: 'f', inputs: [], outputs: [], nodes: [] });
+      g2.enter(fn2);
+      const a = g2.add({ type: 'u32', op: 'const', opts: { id: 'a' } });
+      const b = g2.add({ type: 'u32', op: 'const', opts: { id: 'b', weak: [g2.weak(a)] } });
+      const live = g2.add({
+        type: 'u32',
+        op: 'const',
+        opts: { id: 'live', weak: [g2.weak(b)] },
+      });
+      g2.get(fn2).outputs = [live];
+      g2.exit();
+      g2.removeUnused();
+      g2.check();
+      deepStrictEqual(g2.get(live).opts.weak, []);
+
+      // 3. clone preserves dirtyScopes
+      const g3 = new utils.TreeDAG({ kind: 'module', name: 'cl', nodes: [], outputs: ['0'] }, dagOpts);
+      const fn3 = g3.add({ kind: 'function', name: 'f', inputs: [], outputs: [], nodes: [] });
+      g3.enter(fn3);
+      const first = g3.add({ type: 'u32', op: 'const', opts: { id: 'first' } });
+      const second = g3.add({ type: 'u32', op: 'const', opts: { id: 'second' } });
+      g3.set(first, { type: 'u32', op: 'add', args: [second], opts: { id: 'first' } });
+      g3.get(fn3).outputs = [first];
+      g3.exit();
+      const cloned = g3.clone();
+      cloned.cleanup();
+      cloned.check();
+
+      // 4. check rejects cross-sibling scope edges
+      const g4 = new utils.TreeDAG({ kind: 'module', name: 'sc', nodes: [] }, dagOpts);
+      const fn4 = g4.add({ kind: 'function', name: 'f', inputs: [], outputs: [], nodes: [] });
+      g4.enter(fn4);
+      const b1 = g4.add({ kind: 'block', nodes: [] });
+      g4.enter(b1);
+      const inner1 = g4.add({ type: 'u32', op: 'const', opts: { id: 'inner1' } });
+      g4.get(b1).outputs = [inner1];
+      g4.exit();
+      const b2 = g4.add({ kind: 'block', nodes: [] });
+      g4.enter(b2);
+      const bad = g4.add({ type: 'u32', op: 'add', args: [inner1], opts: { id: 'bad' } });
+      g4.get(b2).outputs = [bad];
+      g4.exit();
+      g4.get(fn4).outputs = [b2];
+      g4.exit();
+      throws(() => g4.check(), /across sibling scopes/);
+
+      // 5. wasmAlign handles 0 and >= 2**32 without returning 63
+      deepStrictEqual(utils.wasmAlign(0), 31);
+      deepStrictEqual(utils.wasmAlign(2 ** 32), 31);
+      deepStrictEqual(utils.wasmAlign(1), 0);
+      deepStrictEqual(utils.wasmAlign(16), 4);
+    });
   });
   describe('SIMD', () => {
     it('shuffleLanes', () => {
@@ -432,6 +516,7 @@ describe('Utils', () => {
         ...lanes[3],
         ...lanes[7],
       ]);
+      deepStrictEqual(types.SIMDUtils.MASKS['16x8'].reverse, [7, 6, 5, 4, 3, 2, 1, 0]);
     });
     it('tmp', () => {
       return;

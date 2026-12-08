@@ -254,20 +254,25 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
     fns[oldName] = fns[name];
     delete fns[name];
     res = res.fn(name, fn.inputs, 'void', (f, pos, len, perBatch, ...args) => {
-      const { u32 } = f.types;
+      const { u32, u64 } = f.types;
       // Fast path
       f.ifElse(
-        u32.eq(len, u32.const(1)),
+        u32.le(len, u32.const(1)),
         [],
         () => void f.functions[oldName].call(pos, len, perBatch, ...args),
         () => {
-          const ceilDiv = (n: any, d: any) => u32.div(u32.add(n, u32.sub(d, u32.const(1))), d);
+          const ceilDiv = (n: any, d: any) =>
+            u32.add(u32.div(n, d), u32.ne(u32.rem(n, d), u32.const(0)));
           let minPerThread = u32.const(1);
           // If perThread is set, it defines the minimum work per participant (in "perBatch" units).
           // This must override the SIMD lanes heuristic: for big perBatch (e.g. 1MB hashes), we still
           // want threads even when batchLen === lanes.
           if (fn.opts.perThread) {
-            minPerThread = u32.max(minPerThread, ceilDiv(u32.const(fn.opts.perThread), perBatch));
+            const safePerBatch = u32.max(perBatch, u32.const(1));
+            minPerThread = u32.max(
+              minPerThread,
+              ceilDiv(u32.const(fn.opts.perThread), safePerBatch)
+            );
           } else if (opts.useSIMD && fn.opts.lanes) {
             // Otherwise keep the lanes heuristic to avoid spawning threads that would mostly run scalar tail.
             minPerThread = u32.select(
@@ -279,10 +284,10 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
           const minThreadsNeeded = ceilDiv(len, minPerThread);
           let wantThreads = minThreadsNeeded;
           if (fn.opts.perThread) {
-            wantThreads = u32.min(
-              minThreadsNeeded,
-              ceilDiv(u32.mul(len, perBatch), u32.const(fn.opts.perThread))
-            );
+            const total64 = u64.mul(u64.fromN('u32', len), u64.fromN('u32', perBatch));
+            const pt64 = u64.const(BigInt(fn.opts.perThread));
+            const w64 = u64.div(u64.add(total64, u64.sub(pt64, u64.const(1n))), pt64);
+            wantThreads = u64.toN('u32', u64.min(u64.fromN('u32', minThreadsNeeded), w64));
           }
           wantThreads = u32.max(u32.const(1), wantThreads); // clamp to 1
           wantThreads = u32.select(u32.eqz(len), u32.const(0), wantThreads); // len=0 -> 0
@@ -478,11 +483,18 @@ function genPool(_opts: CompilerOpts) {
     })
     .fn('mainInstalled', ['u32'], 'void', (f, _modId) => {
       const { u32 } = f.types;
+      const { workers } = (f.memory as any)._worker;
       for (let i = 0; i < 32; i++) {
         f.memory.registry[u32.const(i)].pending.atomics.add(u32.const(1));
       }
-      // Notify all workers about pending installs. Note, even if worker online we want to notify it!
-      (f.functions as any)._worker_notify.call(u32.const(1), u32.const(0xffff_ffff));
+      // Wake idle workers without clobbering an in-flight batch command.
+      // Busy workers observe `pending > 0` right after marking their command done.
+      f.doN([], 31, (i) => {
+        const wid = u32.add(i, u32.const(1));
+        workers[wid].cmd.atomics.compareExchange(u32.const(0), u32.const(1));
+        workers[wid].cmd.atomics.notify(u32.const(1));
+        return [];
+      });
     })
     .fn('mainReset', [], 'void', (f) => {
       const { u32 } = f.types;
@@ -528,6 +540,8 @@ function genPool(_opts: CompilerOpts) {
               });
               f.functions.workerProcess.call(id, curCmd);
               done.atomics.store(u32.const(1));
+              const pendingAfter = f.memory.registry[id].pending.atomics.load();
+              f.brIf('main', u32.ne(pendingAfter, u32.const(0)));
             },
             'main'
           );
