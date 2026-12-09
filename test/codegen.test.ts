@@ -397,6 +397,50 @@ describe('Codegen', () => {
       deepStrictEqual(Array.from(m.segments.items.subarray(96, 128)), Array(32).fill(0x5a));
     });
   });
+  it('split-phase batchFn (_start + _worker_join) offloads all shares and falls back cleanly', () => {
+    const mod = new Module('split_batch')
+      .mem('data', array('u32', {}, 64))
+      .batchFn(
+        'fill',
+        { lanes: 4, perThread: 1024, split: true },
+        ['u32'],
+        (f, lanes, pos, _pb, val) => {
+          const T = f.getType('u32', lanes);
+          f.memory.data.lanes(lanes)[pos].set(T.fromN('u32', val));
+        }
+      );
+    let pendingMask = 0;
+    let out: any;
+    const onlineIds = Array.from({ length: 12 }, (_, i) => i + 1);
+    let mask = 0;
+    const pool = {
+      install: () => 0,
+      online: () => mask,
+      notify(_id: number, selected: number) {
+        pendingMask = selected >>> 0;
+      },
+    };
+    out = exec(toWasm(mod, { useThreads: true, useSIMD: true }), {}, pool);
+    // 1. Offline fallback: executes synchronously on main and returns 0.
+    out.segments.data.fill(0);
+    deepStrictEqual(out.fill_start(0, 48, 2048, 0x11), 0);
+    deepStrictEqual(Array.from(utils.u32(out.segments.data).slice(0, 48)), Array(48).fill(0x11));
+    // 2. Online static offload: 12 workers take all 48 items (0 on main), join completes & wipes stack.
+    mask = onlineIds.reduce((b, id) => (b | (1 << id)) >>> 0, 0);
+    for (const id of onlineIds) out.initWorker(id, 1, 0);
+    out.segments.data.fill(0);
+    pendingMask = 0;
+    const m1 = out.fill_start(0, 48, 2048, 0x22) >>> 0;
+    deepStrictEqual(m1, mask);
+    deepStrictEqual(pendingMask, mask);
+    for (const id of onlineIds) if (m1 & (1 << id)) out.initWorker(id, 0, 1);
+    out._worker_join(m1);
+    deepStrictEqual(Array.from(utils.u32(out.segments.data).slice(0, 48)), Array(48).fill(0x22));
+    deepStrictEqual(
+      Array.from(out.segments['_worker.stack']),
+      Array(out.segments['_worker.stack'].length).fill(0)
+    );
+  });
   describe('Basic', () => {
     it('Basic', () => {
       const m = new Module('basicTest');

@@ -644,7 +644,13 @@ export type Scope<M extends Segs = {}, F = {}> = {
   memory: MemorySurface<M>;
 } & ControlFlow;
 
-type BatchOpts = { lanes: number; perThread?: number; simdPrefer?: boolean; export?: boolean };
+type BatchOpts = {
+  lanes: number;
+  perThread?: number;
+  simdPrefer?: boolean;
+  export?: boolean;
+  split?: boolean;
+};
 
 /** Public function return type specifier. */
 export type RetType = TypeName | readonly TypeName[] | 'void';
