@@ -10,20 +10,22 @@ export type { ArraySpec, FnDef, StructSpec, Val };
 const CACHE_LINE_ALIGN = { align: 128, alignEnd: 128 };
 //const CACHE_LINE_ALIGN = {};
 
+// Control-word offsets in _worker.ctrl (32 u32s = 128 B cache line per hot atomic).
+const CTRL_ONLINE = 0; // cache line 0: online worker bitmask
+const CTRL_SLEEPING = 32; // cache line 1: parked worker bitmask
+const CTRL_NEXT = 64; // cache line 2: dynamic work-stealing cursor
+const CTRL_FNID = 96; // cache line 3: read-only job descriptor
+const CTRL_END = 97;
+const CTRL_PERBATCH = 98;
+const CTRL_TILE = 99;
+const CTRL_GEN = 100;
+const CTRL_LEN = 128;
+
 type WorkerStack = ReturnType<typeof array<'u32', [number]>>;
 type U32Spec = ReturnType<typeof scalar<'u32'>>;
 type WorkerMemory = {
   _worker: StructSpec<{
-    online: U32Spec;
-    sleeping: U32Spec;
-    next: U32Spec;
-    job: StructSpec<{
-      fnId: U32Spec;
-      end: U32Spec;
-      perBatch: U32Spec;
-      tile: U32Spec;
-      gen: U32Spec;
-    }>;
+    ctrl: ReturnType<typeof array<'u32', [128]>>;
     workers: ArraySpec<
       StructSpec<{
         done: U32Spec;
@@ -93,42 +95,55 @@ export function addBatch(mod: Module, opts: CompilerOpts): Module<{}, {}> {
     if (!fn.batch) continue;
     delete (res as any).functions[name]; // remove old version
     const fnArgs = ['u32', 'u32', 'u32', ...fn.inputs];
+    const fnOpts = fn.opts.export === false ? { export: false } : undefined;
     if (opts.useSIMD && fn.opts.lanes > 1) {
-      res = res.fn(name, fnArgs, 'void', (f, pos, len, perBatch, ...args) => {
-        const { u32 } = f.types;
-        const lanes = u32.const(fn.opts.lanes);
-        const end = u32.add(pos, len);
-        const tail = u32.rem(len, lanes);
-        const until = u32.sub(end, tail); // last multiple of lanes
-        // Vector blocks: [pos .. until) step lanes
-        f.forLoop(
-          [pos],
-          (cur) => u32.lt(cur, until),
-          (cur) => [u32.add(cur, lanes)],
-          (cur) => {
-            fn.cb(f, fn.opts.lanes, cur, perBatch, ...args);
-            return [cur];
-          }
-        );
-        // Tail: [until .. end) step 1
-        f.forLoop(
-          [until],
-          (cur) => u32.lt(cur, end),
-          (cur) => [u32.add(cur, u32.const(1))],
-          (cur) => {
-            fn.cb(f, 1, cur, perBatch, ...args);
-            return [cur];
-          }
-        );
-      });
+      res = res.fn(
+        name,
+        fnArgs,
+        'void',
+        (f, pos, len, perBatch, ...args) => {
+          const { u32 } = f.types;
+          const lanes = u32.const(fn.opts.lanes);
+          const end = u32.add(pos, len);
+          const tail = u32.rem(len, lanes);
+          const until = u32.sub(end, tail); // last multiple of lanes
+          // Vector blocks: [pos .. until) step lanes
+          f.forLoop(
+            [pos],
+            (cur) => u32.lt(cur, until),
+            (cur) => [u32.add(cur, lanes)],
+            (cur) => {
+              fn.cb(f, fn.opts.lanes, cur, perBatch, ...args);
+              return [cur];
+            }
+          );
+          // Tail: [until .. end) step 1
+          f.forLoop(
+            [until],
+            (cur) => u32.lt(cur, end),
+            (cur) => [u32.add(cur, u32.const(1))],
+            (cur) => {
+              fn.cb(f, 1, cur, perBatch, ...args);
+              return [cur];
+            }
+          );
+        },
+        fnOpts
+      );
     } else {
-      res = res.fn(name, fnArgs, 'void', (f, pos, len, perBatch, ...args) => {
-        const { u32 } = f.types;
-        f.doN([], len, (i) => {
-          fn.cb(f, 1, u32.add(pos as any, i), perBatch, ...args);
-          return [];
-        });
-      });
+      res = res.fn(
+        name,
+        fnArgs,
+        'void',
+        (f, pos, len, perBatch, ...args) => {
+          const { u32 } = f.types;
+          f.doN([], len, (i) => {
+            fn.cb(f, 1, u32.add(pos as any, i), perBatch, ...args);
+            return [];
+          });
+        },
+        fnOpts
+      );
     }
     const curFn = (res as any).functions[name];
     curFn.batch = true; // mark as batched
@@ -179,19 +194,7 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
   let res = mod.clone().mem(
     '_worker',
     struct({
-      online: scalar('u32', CACHE_LINE_ALIGN),
-      sleeping: scalar('u32', CACHE_LINE_ALIGN),
-      next: scalar('u32', CACHE_LINE_ALIGN),
-      job: struct(
-        {
-          fnId: scalar('u32'),
-          end: scalar('u32'),
-          perBatch: scalar('u32'),
-          tile: scalar('u32'),
-          gen: scalar('u32'),
-        },
-        CACHE_LINE_ALIGN
-      ),
+      ctrl: array('u32', CACHE_LINE_ALIGN, CTRL_LEN),
       workers: array(
         struct(
           {
@@ -214,20 +217,20 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
     .importFn('_worker_onlineBridge', [], ['u32'])
     .fn('_worker_online', [], 'u32', (scope: Scope) => {
       // Single atomic bitmask load replaces scanning 31 worker cache lines.
-      return (scope.memory as any)._worker.online.atomics.load();
+      return (scope.memory as any)._worker.ctrl[CTRL_ONLINE].atomics.load();
     })
     .fn(
       '_worker_notify',
       ['u32', 'u32'],
       'u32',
       (scope: Scope, cmd: Val<'u32'>, mask: Val<'u32'>) => {
-        const { workers, sleeping } = (scope.memory as any)._worker;
+        const { workers, ctrl } = (scope.memory as any)._worker;
         const { u32 } = scope.types;
         const processed = workerIter(scope, mask, (wid, _wbit) => {
           workers[wid].cmd.atomics.store(cmd);
         });
         // Dekker pair with worker park path: only invoke atomic.notify on sleeping workers.
-        const toWake = u32.and(mask, sleeping.atomics.load());
+        const toWake = u32.and(mask, ctrl[CTRL_SLEEPING].atomics.load());
         scope.ifElse(u32.ne(toWake, u32.const(0)), [], () => {
           workerIter(scope, toWake, (wid, _wbit) => {
             workers[wid].cmd.atomics.notify(u32.const(1));
@@ -239,80 +242,79 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
     .fn('stopWorker', ['u32'], 'void', (f, id) => {
       const { u32 } = f.types;
       const bit = workerBit(f, id);
-      (f.memory as any)._worker.online.atomics.and(u32.xor(bit, u32.const(0xffffffff)));
+      (f.memory as any)._worker.ctrl[CTRL_ONLINE].atomics.and(u32.xor(bit, u32.const(0xffffffff)));
     });
+  const hasBatch = Object.keys(batchFnIds).length > 0;
   for (const [name, fn] of Object.entries(prevFunctions)) {
     if (!fn.batch) continue;
     const fns = res.functions as any;
-    // Old function goes into thread_int
     const oldName = `_${name}_thread_int`;
-    fns[oldName] = fns[name];
+    fns[oldName] = { ...fns[name], export: false };
     delete fns[name];
-    const lanesN: number = opts.useSIMD && fn.opts.lanes > 1 ? fn.opts.lanes : 1;
-    const simdAlign = lanesN > 1 && fn.opts.simdPrefer !== false;
-    res = res.fn(name, fn.inputs, 'void', (f, pos, len, perBatch, ...args) => {
-      const { u32, u64 } = f.types;
-      // Fast path
-      f.ifElse(
-        u32.le(len, u32.const(1)),
-        [],
-        () => void f.functions[oldName].call(pos, len, perBatch, ...args),
-        () => {
+  }
+  if (hasBatch) {
+    res = res
+      // Shared private scheduler: computes participants (with SIMD lane-group cap),
+      // selects static vs dynamic tile work-stealing, publishes job, and wakes workers.
+      // Returns [notifyMask, mainLen]; notifyMask == 0 means run single-threaded.
+      .fn(
+        '_worker_dispatch',
+        ['u32', 'u32', 'u32', 'u32', 'u32', 'u32', 'u32'],
+        ['u32', 'u32'],
+        (f: Scope, fnId, pos, len, perBatch, perThread, lanesN, simdAlign) => {
+          const { u32, u64 } = f.types;
+          const { workers, ctrl } = (f.memory as any)._worker;
+          const fns = f.functions as any;
           const ceilDiv = (n: any, d: any) =>
             u32.add(u32.div(n, d), u32.ne(u32.rem(n, d), u32.const(0)));
-          let minPerThread = u32.const(1);
-          if (fn.opts.perThread) {
-            const safePerBatch = u32.max(perBatch, u32.const(1));
-            minPerThread = u32.max(
-              minPerThread,
-              ceilDiv(u32.const(fn.opts.perThread), safePerBatch)
-            );
-          } else if (simdAlign) {
-            minPerThread = u32.select(
-              u32.ge(len, u32.const(lanesN)),
-              u32.const(lanesN),
-              minPerThread
-            );
-          }
+          const safePerBatch = u32.max(perBatch, u32.const(1));
+          const ptMin = ceilDiv(perThread, safePerBatch);
+          const simdMin = u32.select(u32.and(simdAlign, u32.ge(len, lanesN)), lanesN, u32.const(1));
+          const minPerThread = u32.select(
+            u32.ne(perThread, u32.const(0)),
+            u32.max(u32.const(1), ptMin),
+            simdMin
+          );
           const minThreadsNeeded = ceilDiv(len, minPerThread);
-          let wantThreads = minThreadsNeeded;
-          if (fn.opts.perThread) {
-            const total64 = u64.mul(u64.fromN('u32', len), u64.fromN('u32', perBatch));
-            const pt64 = u64.const(BigInt(fn.opts.perThread));
-            const w64 = u64.div(u64.add(total64, u64.sub(pt64, u64.const(1n))), pt64);
-            wantThreads = u64.toN('u32', u64.min(u64.fromN('u32', minThreadsNeeded), w64));
-          }
-          wantThreads = u32.max(u32.const(1), wantThreads); // clamp to 1
-          wantThreads = u32.select(u32.eqz(len), u32.const(0), wantThreads); // len=0 -> 0
-          f.ifElse(
-            u32.le(wantThreads, u32.const(1)), // wantThreads <= 1
-            [],
-            () => void f.functions[oldName].call(pos, len, perBatch, ...args),
-            () => {
-              const { workers, stack, job, next } = (f.memory as any)._worker;
-              const [online] = f.functions._worker_onlineBridge.call();
+          const [wantThreads0] = f.ifElse(
+            u32.ne(perThread, u32.const(0)),
+            [minThreadsNeeded],
+            (_w) => {
+              const total64 = u64.mul(u64.fromN('u32', len), u64.fromN('u32', perBatch));
+              const pt64 = u64.fromN('u32', perThread);
+              const w64 = u64.div(u64.add(total64, u64.sub(pt64, u64.const(1n))), pt64);
+              return [u64.toN('u32', u64.min(u64.fromN('u32', minThreadsNeeded), w64))];
+            }
+          );
+          const wantThreads = u32.select(
+            u32.eqz(len),
+            u32.const(0),
+            u32.max(u32.const(1), wantThreads0)
+          );
+          return f.ifElse(
+            u32.le(wantThreads, u32.const(1)),
+            [u32.const(0), len],
+            (_m, _l) => [u32.const(0), len],
+            (_m, _l) => {
+              const [online] = fns._worker_onlineBridge.call();
               const W = u32.add(u32.popcnt(online), u32.const(1)); // online excludes main
               const limit = opts.threadLimit ? u32.const(opts.threadLimit) : u32.const(32);
               const maxPool = u32.min(W, limit);
 
               // SIMD-aware scheduling: when full SIMD groups can saturate at least half the
-              // logical thread pool (i.e. all physical cores under 2-way SMT), cap participants
-              // to whole SIMD groups and quantize work units to multiples of `lanesN`.
-              let effWant = wantThreads;
-              let unitSize = u32.const(1);
-              if (simdAlign) {
-                const simdGroups = u32.div(len, u32.const(lanesN));
-                const useSimdGroup = u32.and(
-                  u32.ne(simdGroups, u32.const(0)),
-                  u32.ge(u32.shl(simdGroups, 1), maxPool)
-                );
-                effWant = u32.select(
-                  useSimdGroup,
-                  u32.max(u32.const(1), u32.min(wantThreads, simdGroups)),
-                  wantThreads
-                );
-                unitSize = u32.select(useSimdGroup, u32.const(lanesN), u32.const(1));
-              }
+              // logical thread pool, cap participants to whole SIMD groups and quantize units.
+              const simdGroups = u32.div(len, lanesN);
+              const useSimdGroup = u32.and(
+                simdAlign,
+                u32.ne(simdGroups, u32.const(0)),
+                u32.ge(u32.shl(simdGroups, 1), maxPool)
+              );
+              const effWant = u32.select(
+                useSimdGroup,
+                u32.max(u32.const(1), u32.min(wantThreads, simdGroups)),
+                wantThreads
+              );
+              const unitSize = u32.select(useSimdGroup, lanesN, u32.const(1));
 
               const need0 = u32.min(len, maxPool, effWant);
               const need = u32.select(
@@ -320,42 +322,35 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                 u32.const(0),
                 u32.sub(need0, u32.const(1))
               );
-
-              f.ifElse(
+              return f.ifElse(
                 u32.eqz(need),
-                [],
-                () => void f.functions[oldName].call(pos, len, perBatch, ...args),
-                () => {
-                  // Write args before publishing job via atomic store in notifyBridge.
-                  const inputs = fn.origInputs;
-                  for (let p = 0, i = 0; i < inputs.length; i++) {
-                    stack.as8()[p].write(inputs[i], args[i]);
-                    p += sizeof(inputs[i]);
-                  }
+                [u32.const(0), len],
+                (_m, _l) => [u32.const(0), len],
+                (_m, _l) => {
                   const participants = u32.add(need, u32.const(1));
                   const end = u32.add(pos, len);
-                  const curGen = u32.add(job.gen.get(), u32.const(1));
+                  const curGen = u32.add(ctrl[CTRL_GEN].get(), u32.const(1));
                   const totalUnits = ceilDiv(len, unitSize);
-                  // Use dynamic tile work-stealing only when there are enough units to balance
-                  // without losing cache affinity or doubling worst-case per-thread load.
+                  // Use dynamic tile work-stealing only when enough units exist to balance
+                  // without losing lane-aligned cache affinity.
                   const useSteal = u32.ge(totalUnits, u32.shl(participants, 1));
 
-                  job.fnId.set(u32.const(batchFnIds[name]));
-                  job.end.set(end);
-                  job.perBatch.set(perBatch);
-                  job.gen.set(curGen);
+                  ctrl[CTRL_FNID].set(fnId);
+                  ctrl[CTRL_END].set(end);
+                  ctrl[CTRL_PERBATCH].set(perBatch);
+                  ctrl[CTRL_GEN].set(curGen);
 
-                  const [notifyMask] = f.ifElse(
+                  const [notifyMask, mainLen] = f.ifElse(
                     useSteal,
-                    [u32.const(0)],
-                    (_m) => {
+                    [u32.const(0), u32.const(0)],
+                    (_m2, _l2) => {
                       const tileUnits = u32.max(
                         u32.const(1),
                         ceilDiv(totalUnits, u32.shl(participants, 3))
                       );
                       const tile = u32.mul(tileUnits, unitSize);
-                      job.tile.set(tile);
-                      next.atomics.store(pos);
+                      ctrl[CTRL_TILE].set(tile);
+                      ctrl[CTRL_NEXT].atomics.store(pos);
                       // Pick lowest `need` online workers in O(need) via ctz.
                       const [mask] = f.forLoop(
                         [u32.const(0), online, u32.const(0)],
@@ -367,29 +362,17 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                         ],
                         (nm, rem, cnt) => [u32.or(nm, workerBit(f, u32.ctz(rem))), rem, cnt]
                       );
-                      f.functions._worker_notifyBridge.call(u32.const(batchFnIds[name]), mask);
-                      // Main thread participates in the same work-stealing loop.
-                      f.doWhile(
-                        [],
-                        () => u32.const(1),
-                        () => {
-                          const cur = next.atomics.add(tile);
-                          f.brIf('ws_main', u32.ge(cur, end));
-                          const take = u32.min(tile, u32.sub(end, cur));
-                          f.functions[oldName].call(cur, take, perBatch, ...args);
-                        },
-                        'ws_main'
-                      );
-                      return [mask];
+                      fns._worker_notifyBridge.call(fnId, mask);
+                      return [mask, u32.const(0)];
                     },
-                    (_m) => {
+                    (_m2, _l2) => {
                       const chunkUnits = ceilDiv(totalUnits, participants);
                       const chunkSize = u32.mul(chunkUnits, unitSize);
-                      const mainLen = u32.min(len, chunkSize);
+                      const mLen = u32.min(len, chunkSize);
                       const chunks = ceilDiv(len, chunkSize);
                       const limitNeed = u32.min(need, u32.sub(chunks, u32.const(1)));
-                      job.tile.set(u32.const(0));
-                      // Static lane-aligned assignment in O(limitNeed) via ctz (plain stores).
+                      ctrl[CTRL_TILE].set(u32.const(0));
+                      // Static lane-aligned assignment in O(limitNeed) via ctz.
                       const [mask] = f.forLoop(
                         [u32.const(0), online, u32.const(0)],
                         (_nm, rem, cnt) =>
@@ -410,45 +393,29 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                         },
                         'assign'
                       );
-                      f.functions._worker_notifyBridge.call(u32.const(batchFnIds[name]), mask);
-                      f.functions[oldName].call(pos, mainLen, perBatch, ...args);
-                      return [mask];
+                      fns._worker_notifyBridge.call(fnId, mask);
+                      return [mask, mLen];
                     }
                   );
-
-                  // Read-only generation barrier: zero RMW cache-line bouncing.
-                  workerIter(f, notifyMask, (wid, _wbit) => {
-                    f.doWhile(
-                      [],
-                      () => u32.ne(workers[wid].done.atomics.load(), curGen),
-                      () => {},
-                      'spin'
-                    );
-                  });
-                  stack.as8().zero();
+                  return [notifyMask, mainLen];
                 }
               );
             }
           );
-        }
-      );
-    });
-  }
-  if (!prevFunctions.initWorker) {
-    res = res.fn(
-      'initWorker',
-      ['u32', 'u32', 'u32'],
-      'void',
-      (f: any, id: any, notifyOnly: any, doOnce: any) => {
-        const { u32, i64 } = f.types;
-        const { workers, stack, job, next, online, sleeping } = f.memory._worker;
-        const wbit = u32.shl(u32.const(1), u32.toN('i32', id));
-        const nwbit = u32.xor(wbit, u32.const(0xffffffff));
-        const runJob = (curCmd: any) => {
-          const curGen = job.gen.get();
-          const end = job.end.get();
-          const perBatch = job.perBatch.get();
-          const tile = job.tile.get();
+        },
+        { export: false }
+      )
+      // Shared private execution kernel for both main thread and workers.
+      .fn(
+        '_worker_exec',
+        ['u32', 'u32', 'u32'],
+        'void',
+        (f: any, curCmd, wpos, wlen) => {
+          const { u32 } = f.types;
+          const { stack, ctrl } = f.memory._worker;
+          const end = ctrl[CTRL_END].get();
+          const perBatch = ctrl[CTRL_PERBATCH].get();
+          const tile = ctrl[CTRL_TILE].get();
           for (const [name, fnId] of Object.entries(batchFnIds)) {
             const inputs = (mod.functions as any)[name].origInputs;
             f.ifElse(u32.eq(curCmd, u32.const(fnId)), [], () => {
@@ -465,7 +432,7 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                     [],
                     () => u32.const(1),
                     () => {
-                      const cur = next.atomics.add(tile);
+                      const cur = ctrl[CTRL_NEXT].atomics.add(tile);
                       f.brIf('ws_w', u32.ge(cur, end));
                       const take = u32.min(tile, u32.sub(end, cur));
                       f.functions[`_${name}_thread_int`].call(cur, take, perBatch, ...args);
@@ -474,21 +441,107 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                   );
                 },
                 () => {
-                  const worker = workers[id];
-                  const wpos = worker.pos.get();
-                  const wlen = worker.len.get();
                   f.functions[`_${name}_thread_int`].call(wpos, wlen, perBatch, ...args);
                 }
               );
             });
           }
-          workers[id].done.atomics.store(curGen);
+        },
+        { export: false }
+      )
+      // Shared private read-only generation barrier.
+      .fn(
+        '_worker_wait',
+        ['u32'],
+        'void',
+        (f: any, notifyMask) => {
+          const { u32 } = f.types;
+          const { workers, ctrl } = f.memory._worker;
+          const curGen = ctrl[CTRL_GEN].get();
+          workerIter(f, notifyMask, (wid, _wbit) => {
+            f.doWhile(
+              [],
+              () => u32.ne(workers[wid].done.atomics.load(), curGen),
+              () => {},
+              'spin'
+            );
+          });
+        },
+        { export: false }
+      );
+  }
+  for (const [name, fn] of Object.entries(prevFunctions)) {
+    if (!fn.batch) continue;
+    const oldName = `_${name}_thread_int`;
+    const lanesN: number = opts.useSIMD && fn.opts.lanes > 1 ? fn.opts.lanes : 1;
+    const simdAlign = lanesN > 1 && fn.opts.simdPrefer !== false;
+    const fnOpts = fn.opts.export === false ? { export: false } : undefined;
+    res = res.fn(
+      name,
+      fn.inputs,
+      'void',
+      (f, pos, len, perBatch, ...args) => {
+        const { u32 } = f.types;
+        const { stack } = (f.memory as any)._worker;
+        const inputs = fn.origInputs;
+        // Fast path
+        f.ifElse(
+          u32.le(len, u32.const(1)),
+          [],
+          () => void f.functions[oldName].call(pos, len, perBatch, ...args),
+          () => {
+            // Write args before _worker_dispatch publishes via atomic store in notifyBridge.
+            for (let p = 0, i = 0; i < inputs.length; i++) {
+              stack.as8()[p].write(inputs[i], args[i]);
+              p += sizeof(inputs[i]);
+            }
+            const [notifyMask, mainLen] = (f.functions as any)._worker_dispatch.call(
+              u32.const(batchFnIds[name]),
+              pos,
+              len,
+              perBatch,
+              u32.const(fn.opts.perThread || 0),
+              u32.const(lanesN),
+              u32.const(simdAlign ? 1 : 0)
+            );
+            f.ifElse(
+              u32.eqz(notifyMask),
+              [],
+              () => void f.functions[oldName].call(pos, len, perBatch, ...args),
+              () => {
+                (f.functions as any)._worker_exec.call(u32.const(batchFnIds[name]), pos, mainLen);
+                (f.functions as any)._worker_wait.call(notifyMask);
+              }
+            );
+            if (inputs.length > 0) stack.as8().zero();
+          }
+        );
+      },
+      fnOpts
+    );
+  }
+  if (!prevFunctions.initWorker) {
+    res = res.fn(
+      'initWorker',
+      ['u32', 'u32', 'u32'],
+      'void',
+      (f: any, id: any, notifyOnly: any, doOnce: any) => {
+        const { u32, i64 } = f.types;
+        const { workers, ctrl } = f.memory._worker;
+        const wbit = u32.shl(u32.const(1), u32.toN('i32', id));
+        const nwbit = u32.xor(wbit, u32.const(0xffffffff));
+        const runJob = (curCmd: any) => {
+          if (hasBatch) {
+            const worker = workers[id];
+            f.functions._worker_exec.call(curCmd, worker.pos.get(), worker.len.get());
+          }
+          workers[id].done.atomics.store(ctrl[CTRL_GEN].get());
         };
         f.ifElse(
           notifyOnly,
           [],
           () => {
-            online.atomics.or(wbit);
+            ctrl[CTRL_ONLINE].atomics.or(wbit);
           },
           () => {
             f.ifElse(
@@ -496,23 +549,23 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
               [],
               () => {
                 // Pool mode: acquire edge already established by pool cmd exchange.
-                runJob(job.fnId.get());
+                runJob(ctrl[CTRL_FNID].get());
               },
               () => {
                 // Standalone mode: wait on this module's per-worker cmd word.
                 const { cmd } = workers[id];
-                online.atomics.or(wbit);
+                ctrl[CTRL_ONLINE].atomics.or(wbit);
                 f.doWhile(
                   [],
                   () => u32.const(1),
                   () => {
                     const curCmd = cmd.atomics.exchange(u32.const(0));
                     f.ifElse(u32.eqz(curCmd), [], () => {
-                      sleeping.atomics.or(wbit);
+                      ctrl[CTRL_SLEEPING].atomics.or(wbit);
                       f.ifElse(u32.eqz(cmd.atomics.load()), [], () => {
                         cmd.atomics.wait(u32.const(0), i64.const(-1));
                       });
-                      sleeping.atomics.and(nwbit);
+                      ctrl[CTRL_SLEEPING].atomics.and(nwbit);
                       f.br('main.loop');
                     });
                     runJob(curCmd);
@@ -568,10 +621,11 @@ function genPool(_opts: CompilerOpts) {
     })
     .fn('mainInstalled', ['u32'], 'void', (f, _modId) => {
       const { u32 } = f.types;
-      const { workers, sleeping } = (f.memory as any)._worker;
-      for (let i = 0; i < 32; i++) {
-        f.memory.registry[u32.const(i)].pending.atomics.add(u32.const(1));
-      }
+      const { workers, ctrl } = (f.memory as any)._worker;
+      f.doN([], 32, (i) => {
+        f.memory.registry[i].pending.atomics.add(u32.const(1));
+        return [];
+      });
       // Wake idle workers without clobbering an in-flight batch command.
       // Busy workers observe `pending > 0` right after finishing their command.
       f.doN([], 31, (i) => {
@@ -579,7 +633,7 @@ function genPool(_opts: CompilerOpts) {
         workers[wid].cmd.atomics.compareExchange(u32.const(0), u32.const(1));
         return [];
       });
-      const toWake = sleeping.atomics.load();
+      const toWake = ctrl[CTRL_SLEEPING].atomics.load();
       f.ifElse(u32.ne(toWake, u32.const(0)), [], () => {
         workerIter(f as any, toWake, (wid, _wbit) => {
           workers[wid].cmd.atomics.notify(u32.const(1));
@@ -588,19 +642,20 @@ function genPool(_opts: CompilerOpts) {
     })
     .fn('mainReset', [], 'void', (f) => {
       const { u32 } = f.types;
-      const { online, sleeping, workers } = (f.memory as any)._worker;
-      online.atomics.store(u32.const(0));
-      sleeping.atomics.store(u32.const(0));
+      const { ctrl, workers } = (f.memory as any)._worker;
+      ctrl[CTRL_ONLINE].atomics.store(u32.const(0));
+      ctrl[CTRL_SLEEPING].atomics.store(u32.const(0));
       // cleanup pending/installed
-      for (let i = 0; i < 32; i++) {
-        f.memory.registry[u32.const(i)].pending.atomics.store(u32.const(0));
-        f.memory.registry[u32.const(i)].installed.atomics.store(u32.const(0));
-        workers[u32.const(i)].cmd.atomics.store(u32.const(0));
-      }
+      f.doN([], 32, (i) => {
+        f.memory.registry[i].pending.atomics.store(u32.const(0));
+        f.memory.registry[i].installed.atomics.store(u32.const(0));
+        workers[i].cmd.atomics.store(u32.const(0));
+        return [];
+      });
     })
     .fn('initWorker', ['u32'], 'void', (f, id) => {
       const { u32, i64 } = f.types;
-      const { workers, online, sleeping } = (f.memory as any)._worker;
+      const { workers, ctrl } = (f.memory as any)._worker;
       const wbit = u32.shl(u32.const(1), u32.toN('i32', id));
       const nwbit = u32.xor(wbit, u32.const(0xffffffff));
       const { cmd } = workers[id];
@@ -612,36 +667,36 @@ function genPool(_opts: CompilerOpts) {
           // If there is a pending install, stay offline and let onmessage restart us.
         },
         () => {
-          online.atomics.or(wbit);
+          ctrl[CTRL_ONLINE].atomics.or(wbit);
           f.doWhile(
             [],
             () => u32.const(1),
             () => {
               const curCmd = cmd.atomics.exchange(u32.const(0));
               f.ifElse(u32.eqz(curCmd), [], () => {
-                sleeping.atomics.or(wbit);
+                ctrl[CTRL_SLEEPING].atomics.or(wbit);
                 f.ifElse(u32.eqz(cmd.atomics.load()), [], () => {
                   cmd.atomics.wait(u32.const(0), i64.const(-1));
                 });
-                sleeping.atomics.and(nwbit);
+                ctrl[CTRL_SLEEPING].atomics.and(nwbit);
                 f.br('main.loop');
               });
               f.ifElse(u32.eq(curCmd, u32.const(1)), [], () => {
                 const pendingInstall = f.memory.registry[id].pending.atomics.load();
                 f.brIf('main.loop', u32.eqz(pendingInstall));
-                online.atomics.and(nwbit);
+                ctrl[CTRL_ONLINE].atomics.and(nwbit);
                 f.br('main');
               });
               f.functions.workerProcess.call(id, curCmd);
               const pendingAfter = f.memory.registry[id].pending.atomics.load();
               f.ifElse(u32.ne(pendingAfter, u32.const(0)), [], () => {
-                online.atomics.and(nwbit);
+                ctrl[CTRL_ONLINE].atomics.and(nwbit);
                 f.br('main');
               });
             },
             'main'
           );
-          online.atomics.and(nwbit);
+          ctrl[CTRL_ONLINE].atomics.and(nwbit);
         }
       );
     });

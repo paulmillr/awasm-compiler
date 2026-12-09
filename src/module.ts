@@ -644,7 +644,7 @@ export type Scope<M extends Segs = {}, F = {}> = {
   memory: MemorySurface<M>;
 } & ControlFlow;
 
-type BatchOpts = { lanes: number; perThread?: number; simdPrefer?: boolean };
+type BatchOpts = { lanes: number; perThread?: number; simdPrefer?: boolean; export?: boolean };
 
 /** Public function return type specifier. */
 export type RetType = TypeName | readonly TypeName[] | 'void';
@@ -790,7 +790,14 @@ export class Module<M extends Segs = {}, F extends FnRegistry = {}> {
     if (this.functions[name]) throw new Error('function already exists:' + name);
     if (!Number.isSafeInteger(opts.lanes) || opts.lanes < 1)
       throw new Error(`batch function opts: wrong lanes: ${opts.lanes}`);
-    this.functions[name] = { inputs, outputs: 'void', cb, opts, batch: true } as any;
+    this.functions[name] = {
+      inputs,
+      outputs: 'void',
+      cb,
+      opts,
+      batch: true,
+      export: opts.export !== false,
+    } as any;
     return this as any;
   }
   clone(): Module<M, F> {
