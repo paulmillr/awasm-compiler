@@ -273,11 +273,13 @@ describe('Codegen', () => {
         for (const threadLimit of [undefined, 1, 2]) {
           let active = 0;
           let mask = 0;
+          let lastSelected = 0;
           let out: any;
           const pool = {
             install: () => 0,
             online: () => mask,
             notify(_id: number, selected: number) {
+              lastSelected = selected >>> 0;
               for (let id = 1; id < 32; id++)
                 if (selected & (1 << id)) {
                   active = id;
@@ -299,27 +301,82 @@ describe('Codegen', () => {
               for (const perBatch of [1, 8]) {
                 out.segments.data.fill(0);
                 out.segments.owners.fill(0);
+                lastSelected = 0;
                 out.run(3, count, perBatch, 100);
                 const data = new Uint32Array(32);
-                const owners = new Uint32Array(32);
+                const maxPool = Math.min(online.length + 1, threadLimit || 32);
                 const want = Math.ceil(count / Math.max(1, Math.ceil(4 / perBatch)));
-                const participants = Math.max(
-                  1,
-                  Math.min(count, online.length + 1, want, threadLimit || 32)
-                );
-                const chunk = Math.ceil(count / participants);
-                for (let i = 0; i < count; i++) {
-                  data[i + 3] = 103 + i;
-                  const shard = Math.floor(i / chunk);
-                  owners[i + 3] = shard ? online[shard - 1] : 0;
+                const simdGroups = useSIMD ? Math.floor(count / 4) : 0;
+                const useSimdGroup = useSIMD && simdGroups > 0 && simdGroups * 2 >= maxPool;
+                const effWant = useSimdGroup ? Math.max(1, Math.min(want, simdGroups)) : want;
+                const unitSize = useSimdGroup ? 4 : 1;
+                const participants = Math.max(1, Math.min(count, maxPool, effWant));
+                const totalUnits = Math.ceil(count / unitSize);
+                const useSteal = participants > 1 && totalUnits >= participants * 2;
+                for (let i = 0; i < count; i++) data[i + 3] = 103 + i;
+                deepStrictEqual(utils.u32(out.segments.data), data);
+                const gotOwners = utils.u32(out.segments.owners);
+                if (!useSteal) {
+                  const owners = new Uint32Array(32);
+                  const chunk = Math.ceil(totalUnits / participants) * unitSize;
+                  for (let i = 0; i < count; i++) {
+                    const shard = Math.floor(i / chunk);
+                    owners[i + 3] = shard ? online[shard - 1] : 0;
+                  }
+                  deepStrictEqual(gotOwners, owners);
+                } else {
+                  const expectedMask = online
+                    .slice(0, participants - 1)
+                    .reduce((bits, id) => (bits | (1 << id)) >>> 0, 0);
+                  deepStrictEqual(lastSelected, expectedMask);
+                  const allowed = new Set([0, ...online.slice(0, participants - 1)]);
+                  for (let i = 0; i < 32; i++) {
+                    if (i >= 3 && i < 3 + count) deepStrictEqual(allowed.has(gotOwners[i]), true);
+                    else deepStrictEqual(gotOwners[i], 0);
+                  }
                 }
-                deepStrictEqual(
-                  { data: utils.u32(out.segments.data), owners: utils.u32(out.segments.owners) },
-                  { data, owners }
-                );
               }
           }
         }
+  });
+  it('thread batches respect SIMD lane groups and simdPrefer opt-out', () => {
+    for (const simdPrefer of [true, false]) {
+      const mod = new Module(`simd_sched_${simdPrefer}`)
+        .mem('data', array('u32', {}, 64))
+        .batchFn('run', { lanes: 4, perThread: 1024, simdPrefer }, [], (f, lanes, pos) => {
+          const T = f.getType('u32', lanes);
+          f.memory.data.lanes(lanes)[pos].set(T.const(lanes));
+        });
+      let lastSelected = 0;
+      let out: any;
+      const onlineIds = Array.from({ length: 23 }, (_, i) => i + 1);
+      const mask = onlineIds.reduce((b, id) => (b | (1 << id)) >>> 0, 0);
+      const pool = {
+        install: () => 0,
+        online: () => mask,
+        notify(_id: number, selected: number) {
+          lastSelected = selected >>> 0;
+          for (const id of onlineIds) if (selected & (1 << id)) out.initWorker(id, 0, 1);
+        },
+      };
+      out = exec(toWasm(mod, { useThreads: true, useSIMD: true }), {}, pool);
+      for (const id of onlineIds) out.initWorker(id, 1, 0);
+      // 48 items on 24 threads (1 main + 23 workers):
+      // - simdPrefer=true: 12 SIMD groups >= 24/2 -> 11 workers + main, all 48 run 4-lane SIMD!
+      // - simdPrefer=false: 23 workers + main, 2 scalar items each!
+      out.segments.data.fill(0);
+      lastSelected = 0;
+      out.run(0, 48, 2048);
+      const popcnt = lastSelected.toString(2).split('1').length - 1;
+      deepStrictEqual(popcnt, simdPrefer ? 11 : 23);
+      const got = Array.from(utils.u32(out.segments.data).slice(0, 48));
+      deepStrictEqual(got, Array(48).fill(simdPrefer ? 4 : 1));
+      // 16 items on 24 threads: only 4 SIMD groups (< 24/2), so keep 16-way scalar parallelism
+      out.segments.data.fill(0);
+      lastSelected = 0;
+      out.run(0, 16, 2048);
+      deepStrictEqual(lastSelected.toString(2).split('1').length - 1, 15);
+    }
   });
   describe('Basic', () => {
     it('Basic', () => {
@@ -10013,7 +10070,10 @@ describe('Review regressions', () => {
       // Constant float/i64 comparison folds to u32 maskType
       .fn('constCmpFold', [], 'u32', (f) => {
         const { f64, i64, u32 } = f.types;
-        return u32.add(f64.eq(f64.const(2.5), f64.const(2.5)), i64.lt(i64.const(1n), i64.const(3n)));
+        return u32.add(
+          f64.eq(f64.const(2.5), f64.const(2.5)),
+          i64.lt(i64.const(1n), i64.const(3n))
+        );
       })
       // Float -0 + 0 must produce +0 (must not fold away + 0)
       .fn('negZeroPlusZero', ['f64'], 'f64', (f, x) => {
@@ -10133,7 +10193,11 @@ describe('Review regressions', () => {
 
     testBoth(mod, (inst) => {
       inst.simdOps();
-      const f32v = new Float32Array(inst.segments.f32Out.buffer, inst.segments.f32Out.byteOffset, 8);
+      const f32v = new Float32Array(
+        inst.segments.f32Out.buffer,
+        inst.segments.f32Out.byteOffset,
+        8
+      );
       deepStrictEqual(Array.from(f32v), [1, 2, 12, 13, -1, -2, -3, -4]);
       const u32v = new Uint32Array(inst.segments.u32Out.buffer, inst.segments.u32Out.byteOffset, 8);
       deepStrictEqual(Array.from(u32v), [1, 2, 3, 4, 2, 1, 4, 3]);
@@ -10264,10 +10328,11 @@ describe('Review regressions', () => {
       exec(toJs(thBase, { shared: true, useThreads: true }), thImports),
     ]) {
       const readChunk = (c: number) =>
-        new DataView(inst.segments.out_chunks[c].buffer, inst.segments.out_chunks[c].byteOffset, 4).getUint32(
-          0,
-          true
-        );
+        new DataView(
+          inst.segments.out_chunks[c].buffer,
+          inst.segments.out_chunks[c].byteOffset,
+          4
+        ).getUint32(0, true);
       // len = 0 must not trap or touch memory
       inst.work(0, 0, 0);
       deepStrictEqual([readChunk(0), readChunk(1)], [0, 0]);
