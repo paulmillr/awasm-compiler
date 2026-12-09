@@ -378,6 +378,25 @@ describe('Codegen', () => {
       deepStrictEqual(lastSelected.toString(2).split('1').length - 1, 15);
     }
   });
+  it('symbolic range().as8().zero() uses aligned struct stride', () => {
+    const item = struct({ a: array('u32', {}, 4), tail: 'u32' }); // size=20, align=16, stride=32
+    const mod = new Module('sym_range_stride')
+      .mem('items', array(item, {}, 4))
+      .fn('wipe', ['u32', 'u32'], 'void', (f, pos, len) => {
+        f.memory.items.range(pos, len).as8().zero();
+      });
+    testBoth(mod, (m) => {
+      m.segments.items.fill(0xa5);
+      m.wipe(0, 4);
+      deepStrictEqual(Array.from(m.segments.items), Array(m.segments.items.length).fill(0));
+      m.segments.items.fill(0x5a);
+      m.wipe(1, 2);
+      // Slot 0 and slot 3 untouched; slots 1 and 2 completely zeroed including tail word.
+      deepStrictEqual(Array.from(m.segments.items.subarray(0, 32)), Array(32).fill(0x5a));
+      deepStrictEqual(Array.from(m.segments.items.subarray(32, 96)), Array(64).fill(0));
+      deepStrictEqual(Array.from(m.segments.items.subarray(96, 128)), Array(32).fill(0x5a));
+    });
+  });
   describe('Basic', () => {
     it('Basic', () => {
       const m = new Module('basicTest');
