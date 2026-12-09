@@ -134,10 +134,10 @@ function getSize(spec: ArraySpec | StructSpec | ScalarSpec<any>, noPad = false):
     return addPaddedSize({ spec, size, align, alignEnd, opts });
   } else if (spec.kind === 'array') {
     let inner = getSize(spec.type);
-    if (isSymbolicArr(spec)) return checkRegion(getSymbolicArray(spec, inner));
-    const { count } = getArrayCount(spec);
     align = lcm(align, inner.align);
     inner = { ...inner, paddedSize: utilsAlign(inner.paddedSize, inner.align) }; // make sure next element is aligned
+    if (isSymbolicArr(spec)) return checkRegion(getSymbolicArray(spec, inner));
+    const { count } = getArrayCount(spec);
     const size = inner.paddedSize * count;
     return checkRegion(
       addPaddedSize({
