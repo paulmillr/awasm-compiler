@@ -318,10 +318,18 @@ describe('Codegen', () => {
                 const gotOwners = utils.u32(out.segments.owners);
                 if (!useSteal) {
                   const owners = new Uint32Array(32);
-                  const chunk = Math.ceil(totalUnits / participants) * unitSize;
-                  for (let i = 0; i < count; i++) {
-                    const shard = Math.floor(i / chunk);
-                    owners[i + 3] = shard ? online[shard - 1] : 0;
+                  const activeParts = Math.min(participants, totalUnits);
+                  const baseUnits = Math.floor(totalUnits / activeParts);
+                  const remUnits = totalUnits % activeParts;
+                  let off = 0;
+                  for (let shard = 0; shard < activeParts && off < count; shard++) {
+                    const size = Math.min(
+                      (baseUnits + (shard < remUnits ? 1 : 0)) * unitSize,
+                      count - off
+                    );
+                    const ownerId = shard ? online[shard - 1] : 0;
+                    for (let j = 0; j < size; j++) owners[off + j + 3] = ownerId;
+                    off += size;
                   }
                   deepStrictEqual(gotOwners, owners);
                 } else {
@@ -440,6 +448,42 @@ describe('Codegen', () => {
       Array.from(out.segments['_worker.stack']),
       Array(out.segments['_worker.stack'].length).fill(0)
     );
+  });
+  it('balanced static partition wakes all participants when totalUnits is slightly above participants', () => {
+    const mod = new Module('bal_static')
+      .mem('data', array('u32', {}, 64))
+      .batchFn('inc', { lanes: 2, perThread: 128, split: true }, [], (f, lanes, pos, _pb) => {
+        const T = f.getType('u32', lanes);
+        const slot = f.memory.data.lanes(lanes)[pos];
+        slot.set(T.add(slot.get(), T.const(1)));
+      });
+    const onlineIds = Array.from({ length: 23 }, (_, i) => i + 1);
+    const fullMask = onlineIds.reduce((b, id) => (b | (1 << id)) >>> 0, 0);
+    let lastMask = 0;
+    const pool = {
+      install: () => 0,
+      online: () => fullMask,
+      notify(_id: number, selected: number) {
+        lastMask = selected >>> 0;
+      },
+    };
+    const out = exec(toWasm(mod, { useThreads: true, useSIMD: true }), {}, pool);
+    for (const id of onlineIds) out.initWorker(id, 1, 0);
+    // 48 lanes / 2-lane SIMD = 24 units across 23 offloaded workers -> all 23 workers run (1 gets 4, 22 get 2).
+    for (const len of [48, 47, 25, 5]) {
+      out.segments.data.fill(0);
+      lastMask = 0;
+      const m = out.inc_start(0, len, 1024) >>> 0;
+      if (len === 48) deepStrictEqual(m, fullMask);
+      deepStrictEqual(lastMask, m);
+      for (const id of onlineIds) if (m & (1 << id)) out.initWorker(id, 0, 1);
+      out._worker_join(m);
+      deepStrictEqual(Array.from(utils.u32(out.segments.data).slice(0, len)), Array(len).fill(1));
+      deepStrictEqual(
+        Array.from(utils.u32(out.segments.data).slice(len, 64)),
+        Array(64 - len).fill(0)
+      );
+    }
   });
   describe('Basic', () => {
     it('Basic', () => {

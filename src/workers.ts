@@ -387,39 +387,63 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                       return [mask, u32.const(0)];
                     },
                     (_m2, _l2) => {
-                      const chunkUnits = ceilDiv(totalUnits, participants);
-                      const chunkSize = u32.mul(chunkUnits, unitSize);
-                      const mLen = u32.select(offloadMain, u32.const(0), u32.min(len, chunkSize));
-                      const chunks = ceilDiv(len, chunkSize);
+                      const activeParts = u32.min(participants, totalUnits);
+                      const baseUnits = u32.div(totalUnits, activeParts);
+                      const remUnits = u32.rem(totalUnits, activeParts);
+                      const baseSize = u32.mul(baseUnits, unitSize);
+                      const extraSize = u32.add(baseSize, unitSize);
+                      const mSize = u32.select(u32.ne(remUnits, u32.const(0)), extraSize, baseSize);
+                      const mLen = u32.select(offloadMain, u32.const(0), u32.min(len, mSize));
+                      const startPos = u32.add(pos, mLen);
+                      const workerRem = u32.select(
+                        offloadMain,
+                        remUnits,
+                        u32.select(
+                          u32.ne(remUnits, u32.const(0)),
+                          u32.sub(remUnits, u32.const(1)),
+                          u32.const(0)
+                        )
+                      );
                       const maxWorkers = u32.select(
                         offloadMain,
-                        chunks,
-                        u32.sub(chunks, u32.const(1))
+                        activeParts,
+                        u32.sub(activeParts, u32.const(1))
                       );
                       const limitNeed = u32.min(need, maxWorkers);
                       ctrl[CTRL_TILE].set(u32.const(0));
-                      // Static lane-aligned assignment in O(limitNeed) via ctz.
+                      // Balanced static lane-aligned assignment in O(limitNeed) via ctz.
                       const [mask] = f.forLoop(
-                        [u32.const(0), online, u32.const(0)],
-                        (_nm, rem, cnt) =>
-                          u32.and(u32.lt(cnt, limitNeed), u32.ne(rem, u32.const(0))),
-                        (nm, rem, cnt) => [nm, u32.and(rem, u32.sub(rem, u32.const(1))), cnt],
-                        (nm, rem, cnt) => {
+                        [u32.const(0), online, u32.const(0), startPos],
+                        (_nm, rem, cnt, curPos) =>
+                          u32.and(
+                            u32.lt(cnt, limitNeed),
+                            u32.ne(rem, u32.const(0)),
+                            u32.lt(curPos, end)
+                          ),
+                        (nm, rem, cnt, curPos) => [
+                          nm,
+                          u32.and(rem, u32.sub(rem, u32.const(1))),
+                          cnt,
+                          curPos,
+                        ],
+                        (nm, rem, cnt, curPos) => {
                           const wid = u32.ctz(rem);
-                          const idx = u32.select(offloadMain, cnt, u32.add(cnt, u32.const(1)));
-                          const start = u32.add(pos, u32.mul(idx, chunkSize));
-                          const valid = u32.lt(start, end);
-                          [nm, cnt] = f.ifElse(valid, [nm, cnt], (nm, cnt) => {
-                            const take = u32.min(chunkSize, u32.sub(end, start));
-                            workers[wid].pos.set(start);
-                            workers[wid].len.set(take);
-                            return [u32.or(nm, workerBit(f, wid)), u32.add(cnt, u32.const(1))];
-                          });
-                          return [nm, rem, cnt];
+                          const wantSize = u32.select(u32.lt(cnt, workerRem), extraSize, baseSize);
+                          const take = u32.min(wantSize, u32.sub(end, curPos));
+                          workers[wid].pos.set(curPos);
+                          workers[wid].len.set(take);
+                          return [
+                            u32.or(nm, workerBit(f, wid)),
+                            rem,
+                            u32.add(cnt, u32.const(1)),
+                            u32.add(curPos, take),
+                          ];
                         },
                         'assign'
                       );
-                      fns._worker_notifyBridge.call(fnId, mask);
+                      f.ifElse(u32.ne(mask, u32.const(0)), [], () => {
+                        fns._worker_notifyBridge.call(fnId, mask);
+                      });
                       return [mask, mLen];
                     }
                   );
