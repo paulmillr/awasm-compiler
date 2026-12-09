@@ -21,8 +21,9 @@ const CTRL_TILE = 99;
 const CTRL_GEN = 100;
 const CTRL_SPIN = 101;
 const CTRL_LEN = 128;
-// Bounded read-only spin iterations (~12-15 us) used ONLY when activeWorkers <= W / 2.
-const SAFE_SPIN_ITERS = 25000;
+// Bounded read-only spin iterations (~4-5 us on x86, ~12-20 us on ARM64 P-cores)
+// used ONLY when activeWorkers <= W / 2.
+const SAFE_SPIN_ITERS = 8000;
 
 type WorkerStack = ReturnType<typeof array<'u32', [number]>>;
 type U32Spec = ReturnType<typeof scalar<'u32'>>;
@@ -237,7 +238,10 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
           u32.const(SAFE_SPIN_ITERS),
           u32.const(0)
         );
-        ctrl[CTRL_SPIN].set(spin);
+        const prevSpin = ctrl[CTRL_SPIN].atomics.load();
+        scope.ifElse(u32.ne(spin, prevSpin), [], () => {
+          ctrl[CTRL_SPIN].atomics.store(spin);
+        });
         const processed = workerIter(scope, mask, (wid, _wbit) => {
           workers[wid].cmd.atomics.store(cmd);
         });
@@ -322,15 +326,22 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
 
               // SIMD-aware scheduling: when full SIMD groups can saturate at least half the
               // logical thread pool, cap participants to whole SIMD groups and quantize units.
+              // For 2-lane SIMD (u64x2) during split offload with groups >= maxPool, cap workers
+              // to simdGroups/2 so dynamic tile stealing stays active across physical/P-cores.
               const simdGroups = u32.div(len, lanesN);
               const useSimdGroup = u32.and(
                 simdAlign,
                 u32.ne(simdGroups, u32.const(0)),
                 u32.ge(u32.shl(simdGroups, 1), maxPool)
               );
+              const simdCap = u32.select(
+                u32.and(offloadMain, u32.eq(lanesN, u32.const(2)), u32.ge(simdGroups, maxPool)),
+                u32.max(u32.const(1), u32.shr(simdGroups, 1)),
+                simdGroups
+              );
               const effWant = u32.select(
                 useSimdGroup,
-                u32.max(u32.const(1), u32.min(wantThreads, simdGroups)),
+                u32.max(u32.const(1), u32.min(wantThreads, simdCap)),
                 wantThreads
               );
               const unitSize = u32.select(useSimdGroup, lanesN, u32.const(1));
@@ -367,7 +378,7 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                     (_m2, _l2) => {
                       const tileUnits = u32.max(
                         u32.const(1),
-                        ceilDiv(totalUnits, u32.shl(participants, 3))
+                        ceilDiv(totalUnits, u32.shl(participants, 4))
                       );
                       const tile = u32.mul(tileUnits, unitSize);
                       ctrl[CTRL_TILE].set(tile);
@@ -669,7 +680,7 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                   () => {
                     const curCmd = cmd.atomics.exchange(u32.const(0));
                     f.ifElse(u32.eqz(curCmd), [], () => {
-                      const spinMax = ctrl[CTRL_SPIN].get();
+                      const spinMax = ctrl[CTRL_SPIN].atomics.load();
                       f.ifElse(u32.ne(spinMax, u32.const(0)), [], () => {
                         f.forLoop(
                           [u32.const(0)],
@@ -793,7 +804,7 @@ function genPool(_opts: CompilerOpts) {
             () => {
               const curCmd = cmd.atomics.exchange(u32.const(0));
               f.ifElse(u32.eqz(curCmd), [], () => {
-                const spinMax = ctrl[CTRL_SPIN].get();
+                const spinMax = ctrl[CTRL_SPIN].atomics.load();
                 f.ifElse(u32.ne(spinMax, u32.const(0)), [], () => {
                   f.forLoop(
                     [u32.const(0)],
