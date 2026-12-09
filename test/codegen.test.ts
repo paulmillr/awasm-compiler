@@ -452,12 +452,12 @@ describe('Codegen', () => {
   it('balanced static partition wakes all participants when totalUnits is slightly above participants', () => {
     const mod = new Module('bal_static')
       .mem('data', array('u32', {}, 64))
-      .batchFn('inc', { lanes: 2, perThread: 128, split: true }, [], (f, lanes, pos, _pb) => {
+      .batchFn('inc', { lanes: 4, perThread: 128, split: true }, [], (f, lanes, pos, _pb) => {
         const T = f.getType('u32', lanes);
         const slot = f.memory.data.lanes(lanes)[pos];
         slot.set(T.add(slot.get(), T.const(1)));
       });
-    const onlineIds = Array.from({ length: 23 }, (_, i) => i + 1);
+    const onlineIds = Array.from({ length: 12 }, (_, i) => i + 1);
     const fullMask = onlineIds.reduce((b, id) => (b | (1 << id)) >>> 0, 0);
     let lastMask = 0;
     const pool = {
@@ -469,12 +469,12 @@ describe('Codegen', () => {
     };
     const out = exec(toWasm(mod, { useThreads: true, useSIMD: true }), {}, pool);
     for (const id of onlineIds) out.initWorker(id, 1, 0);
-    // 48 lanes / 2-lane SIMD = 24 units across 23 offloaded workers -> all 23 workers run (1 gets 4, 22 get 2).
-    for (const len of [48, 47, 25, 5]) {
+    // 52 lanes / 4-lane SIMD = 13 units across 12 offloaded workers -> all 12 workers run (1 gets 8, 11 get 4).
+    for (const len of [52, 51, 48, 5]) {
       out.segments.data.fill(0);
       lastMask = 0;
       const m = out.inc_start(0, len, 1024) >>> 0;
-      if (len === 48) deepStrictEqual(m, fullMask);
+      if (len === 52) deepStrictEqual(m, fullMask);
       deepStrictEqual(lastMask, m);
       for (const id of onlineIds) if (m & (1 << id)) out.initWorker(id, 0, 1);
       out._worker_join(m);
@@ -484,6 +484,50 @@ describe('Codegen', () => {
         Array(64 - len).fill(0)
       );
     }
+  });
+  it('emits native v128.andnot and v128.bitselect in Wasm SIMD and matches JS', () => {
+    const mod = new Module('simd_bitops')
+      .mem('a', array('u32', {}, 4))
+      .mem('b', array('u32', {}, 4))
+      .mem('c', array('u32', {}, 4))
+      .mem('out', array('u32', {}, 8))
+      .fn('run', [], 'void', (f) => {
+        const T = f.getType('u32', 4);
+        const a = f.memory.a.lanes(4)[0].get();
+        const b = f.memory.b.lanes(4)[0].get();
+        const c = f.memory.c.lanes(4)[0].get();
+        f.memory.out.lanes(4)[0].set(T.and(a, T.not(b)));
+        f.memory.out.lanes(4)[4].set(T.select(a, b, c));
+      });
+    const wasmRes = toWasm(mod, { useSIMD: true });
+    const b64 = wasmRes.raw.match(/['"]([A-Za-z0-9+/=]{20,})['"]/)?.[1];
+    deepStrictEqual(typeof b64, 'string');
+    const bytes = Buffer.from(b64!, 'base64');
+    let hasAndnot = false;
+    let hasBitselect = false;
+    for (let i = 0; i + 1 < bytes.length; i++) {
+      if (bytes[i] === 0xfd && bytes[i + 1] === 0x4f) hasAndnot = true;
+      if (bytes[i] === 0xfd && bytes[i + 1] === 0x52) hasBitselect = true;
+    }
+    deepStrictEqual(hasAndnot, true);
+    deepStrictEqual(hasBitselect, true);
+    const w = exec(wasmRes);
+    const j = exec(toJs(mod, { useSIMD: true }));
+    const A = [0xf0f0f0f0, 0x12345678, 0xaaaaaaaa, 0x00ff00ff];
+    const B = [0x0f0f0f0f, 0x87654321, 0x55555555, 0x11223344];
+    const C = [0xdeadbeef, 0xcafebabe, 0x01020304, 0xfedcba98];
+    for (const m of [w, j]) {
+      utils.u32(m.segments.a).set(A);
+      utils.u32(m.segments.b).set(B);
+      utils.u32(m.segments.c).set(C);
+      m.run();
+    }
+    const expected = [
+      ...A.map((x, i) => (x & ~B[i]) >>> 0),
+      ...A.map((x, i) => ((B[i] & x) | (C[i] & ~x)) >>> 0),
+    ];
+    deepStrictEqual(Array.from(utils.u32(w.segments.out)), expected);
+    deepStrictEqual(Array.from(utils.u32(j.segments.out)), expected);
   });
   describe('Basic', () => {
     it('Basic', () => {

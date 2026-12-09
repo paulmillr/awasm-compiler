@@ -1716,7 +1716,7 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
         const swap32 = (x: FnOp) => {
           const hi = opLT('and', [
             opLT('rotr', [x, constOf(LT, 8)]),
-            constOf(LT, LT === 'i32' ? (0xff00ff00 | 0) : 0xff00ff00),
+            constOf(LT, LT === 'i32' ? 0xff00ff00 | 0 : 0xff00ff00),
           ]);
           const lo = opLT('and', [opLT('rotl', [x, constOf(LT, 8)]), constOf(LT, 0x00ff00ff)]);
           return opLT('or', [hi, lo]);
@@ -2423,7 +2423,7 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
         }
       }
     }
-    if (isOp(node, 'and') && types.IntType.has(node.type) && types.ScalarType.has(node.type)) {
+    if (isOp(node, 'and') && types.IntType.has(node.type)) {
       for (let i = 0; i < args.length; i++) {
         const not = opNode(args[i]);
         if (!not || not.op !== 'not' || not.type !== node.type) continue;
@@ -3708,7 +3708,9 @@ export function lowerU64Arg(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite 
             if (Array.isArray(map)) {
               const prevArg = node.args[i];
               const inputTypes = node.opts.inputTypes as TypeName[] | undefined;
-              const prevType = inputTypes ? inputTypes[i] : types.nodeRetType(fn, fn.byIdx(prevArg));
+              const prevType = inputTypes
+                ? inputTypes[i]
+                : types.nodeRetType(fn, fn.byIdx(prevArg));
               const T = fn.types[prevType];
               const newArg = T.to(normType(prevType), fn.byIdx(prevArg));
               newArgs.push(...newArg.map((i: any) => i.idx));
@@ -3900,7 +3902,8 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
     }
     if (node.op === 'neg' && types.IntType.has(node.type) && types.SignedType.has(node.type))
       return T.sub(T.const(0), args[0]);
-    if (node.op === 'andnot') return T.and(args[0], T.not(args[1]));
+    if (node.op === 'andnot' && !types.SIMDType.has(node.type))
+      return T.and(args[0], T.not(args[1]));
     if (node.op === 'abs' && types.IntType.has(node.type))
       return T.select(T.ge(args[0], T.const(0)), args[0], T.neg(args[0]));
     if (node.op === 'eqz' && (types.FloatType.has(node.type) || types.SIMDType.has(node.type)))
