@@ -1,6 +1,6 @@
 {
   "name": "@awasm/compiler",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "Auditable js-to-wasm compiler, focusing on ultra-high performance & security",
   "files": [
     "src",
