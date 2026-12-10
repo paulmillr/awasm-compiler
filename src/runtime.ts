@@ -1,7 +1,6 @@
 // Small runtime executor
 // Runs stull in runtime instead of compilation. Useful for debug and if
 // you want to run module in very slow mode without compilation
-import type { TArg } from '@scure/base';
 import * as P from 'micro-packed';
 import type { CompilerOpts, ModuleGraph } from './codegen.ts';
 import { allocateMemSpec, memoryProxy } from './memory.ts';
@@ -279,7 +278,7 @@ function getTypes(mod: any) {
         );
         return types.TypeCoders[vTypeName].encode(bigs as any);
       };
-      const decodeVals = (bytes: TArg<Uint8Array>) => {
+      const decodeVals = (bytes: Uint8Array) => {
         const view = createView(bytes as Uint8Array);
         const out = new Array(bytes.length / laneSize);
         for (let i = 0; i < out.length; i++) {
@@ -487,7 +486,7 @@ const getPosLanes = (region: any, pos?: number) => {
  * Runtime version of 'memory.ts/memOps'
  */
 function memOps(
-  { view, buf }: TArg<{ view: DataView; buf: Uint8Array }>,
+  { view, buf }: { view: DataView; buf: Uint8Array },
   f: ModuleGraph,
   name: string,
   region: any,
@@ -890,7 +889,7 @@ function memOps(
 /**
  * Runtime version of 'codegen.ts/genScope'
  */
-function genScope(typeMod: any, _mod: Module, memoryExport: TArg<Uint8Array>, segments: any) {
+function genScope(typeMod: any, _mod: Module, memoryExport: Uint8Array, segments: any) {
   const isBr = (e: any): e is BrSentinel => !!e && e.__br === 1;
   type BrSentinel = { __br: 1; depth: number | string; values: any[] };
   const mkBr = (depth: number | string, values: any[]): BrSentinel => ({ __br: 1, depth, values });
