@@ -14,8 +14,8 @@
     "./utils.js": "./src/utils.ts"
   },
   "imports": {
-    "@scure/base": "jsr:@scure/base@2.4.0",
-    "micro-packed": "jsr:@paulmillr/micro-packed@0.11.1"
+    "@scure/base": "jsr:@scure/base@2.5.1",
+    "micro-packed": "jsr:@paulmillr/micro-packed@0.12.0"
   },
   "publish": {
     "include": ["src", "jsr.json", "LICENSE", "README.md"]

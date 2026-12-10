@@ -1,4 +1,3 @@
-import { type TArg, type TRet } from '@scure/base';
 import * as P from 'micro-packed';
 
 /** Extracts the element type from a readonly array. */
@@ -54,8 +53,8 @@ export function deepFreeze<T>(obj: T): T {
  * u8(new Uint16Array([0x1234]));
  * ```
  */
-export function u8(arr: TArg<TypedArray>): TRet<Uint8Array> {
-  return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength) as TRet<Uint8Array>;
+export function u8(arr: TypedArray): Uint8Array {
+  return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
 }
 
 /**
@@ -68,12 +67,8 @@ export function u8(arr: TArg<TypedArray>): TRet<Uint8Array> {
  * u32(new Uint8Array([1, 0, 0, 0]));
  * ```
  */
-export function u32(arr: TArg<TypedArray>): TRet<Uint32Array> {
-  return new Uint32Array(
-    arr.buffer,
-    arr.byteOffset,
-    Math.floor(arr.byteLength / 4)
-  ) as TRet<Uint32Array>;
+export function u32(arr: TypedArray): Uint32Array {
+  return new Uint32Array(arr.buffer, arr.byteOffset, Math.floor(arr.byteLength / 4));
 }
 
 /**
@@ -86,7 +81,7 @@ export function u32(arr: TArg<TypedArray>): TRet<Uint32Array> {
  * createView(new Uint8Array([1, 2, 3]));
  * ```
  */
-export function createView(arr: TArg<TypedArray>): DataView {
+export function createView(arr: TypedArray): DataView {
   return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
 }
 
@@ -322,7 +317,7 @@ export const chunks = <T>(a: readonly T[], size: number): T[][] => {
  * chunkBytes(new Uint8Array([1, 2, 3, 4]), 2);
  * ```
  */
-export function chunkBytes(a: TArg<Uint8Array>, size: number): TRet<Uint8Array[]> {
+export function chunkBytes(a: Uint8Array, size: number): Uint8Array[] {
   if (!isBytes(a)) throw new TypeError('"a" expected Uint8Array, got type=' + typeof a);
   if (size <= 0) throw new RangeError('size must be > 0');
   const full = Math.floor(a.length / size); // number of full chunks (floor)
@@ -332,7 +327,7 @@ export function chunkBytes(a: TArg<Uint8Array>, size: number): TRet<Uint8Array[]
     res.push(a.subarray(pos, pos + size));
     pos += paddedChunkSize;
   }
-  return res as TRet<Uint8Array[]>;
+  return res;
 }
 
 /**
@@ -2342,7 +2337,7 @@ export function deinterleave<T>(arr: readonly T[], k: number): T[][] {
  * concatBytes(new Uint8Array([1]), new Uint8Array([2]));
  * ```
  */
-export function concatBytes(...arrays: TArg<Uint8Array[]>): TRet<Uint8Array> {
+export function concatBytes(...arrays: Uint8Array[]): Uint8Array {
   let sum = 0;
   for (let i = 0; i < arrays.length; i++) {
     const a = arrays[i];
@@ -2354,7 +2349,7 @@ export function concatBytes(...arrays: TArg<Uint8Array[]>): TRet<Uint8Array> {
     res.set(a, pad);
     pad += a.length;
   }
-  return res as TRet<Uint8Array>;
+  return res;
 }
 
 /**

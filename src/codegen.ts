@@ -1910,8 +1910,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
             instrs: Instr | Instr[],
             seen = new Set<NodeIdx>()
           ): boolean => {
-            if (Array.isArray(instrs))
-              return instrs.some((op) => instrReadsOverwritten(op, seen));
+            if (Array.isArray(instrs)) return instrs.some((op) => instrReadsOverwritten(op, seen));
             if (!instrs) return false;
             if (instrs.TAG === 'local.get' && overwrittenLocals.has(Number(instrs.data)))
               return true;

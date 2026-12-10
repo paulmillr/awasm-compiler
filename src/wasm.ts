@@ -1,4 +1,3 @@
-import type { TRet } from '@scure/base';
 import * as P from 'micro-packed';
 import { aarray, deepFreeze, F32LE, F64LE } from './utils.ts';
 
@@ -64,9 +63,9 @@ type WasmInstruction =
 type WasmLocal = { count: bigint; type: P.UnwrapCoder<typeof ValType> };
 type WasmCode = { locals: WasmLocal[]; instructions: WasmInstruction[] };
 type WasmDataSegment =
-  | { TAG: 'active'; data: { offset: WasmInstruction[]; bytes: TRet<Uint8Array> } }
-  | { TAG: 'passive'; data: TRet<Uint8Array> }
-  | { TAG: 'activeMem'; data: { mem: bigint; offset: WasmInstruction[]; bytes: TRet<Uint8Array> } };
+  | { TAG: 'active'; data: { offset: WasmInstruction[]; bytes: Uint8Array } }
+  | { TAG: 'passive'; data: Uint8Array }
+  | { TAG: 'activeMem'; data: { mem: bigint; offset: WasmInstruction[]; bytes: Uint8Array } };
 type TagEntry<Tag extends number, Coder extends P.CoderType<any>> = [Tag, Coder];
 type MappedTagValue<T> = P.Values<{
   [K in keyof T]: T[K] extends TagEntry<number, infer Coder>
@@ -770,18 +769,18 @@ const wasmSections: WasmSections = /* @__PURE__ */ (() => ({
 }))();
 
 /** Coder for top-level Wasm sections. */
-export const wasmSection: TRet<P.CoderType<WasmSection>> = /* @__PURE__ */ (() =>
-  deepFreeze(P.mappedTag(P.U8, wasmSections)) as TRet<P.CoderType<WasmSection>>)();
+export const wasmSection: P.CoderType<WasmSection> = /* @__PURE__ */ (() =>
+  deepFreeze(P.mappedTag(P.U8, wasmSections)))();
 
 /** Generic Wasm binary coder and decoder. */
-export const wasmBinary: TRet<P.CoderType<WasmBinary>> = /* @__PURE__ */ (() =>
+export const wasmBinary: P.CoderType<WasmBinary> = /* @__PURE__ */ (() =>
   deepFreeze(
     P.struct({
       magic: P.magic(P.string(4), '\0asm'),
       version: P.U32LE,
       sections: P.array(null, wasmSection),
     })
-  ) as TRet<P.CoderType<WasmBinary>>)();
+  ))();
 
 /** Lowered module shape consumed by the raw Wasm and JavaScript backends. */
 export type WasmModule = {
@@ -891,7 +890,7 @@ export function wasmMemoryOpts(mod: WasmModule): WasmMemoryOpts {
  * createWasm({ name: 'demo', memory: { size: 0 }, functions: [] });
  * ```
  */
-export function createWasm(mod: WasmModule): TRet<Uint8Array> {
+export function createWasm(mod: WasmModule): Uint8Array {
   if (!P.utils.isPlainObject(mod))
     throw new TypeError(`"mod" expected object, got type=${typeof mod}`);
   aarray(mod.functions, 'mod.functions');
@@ -968,9 +967,14 @@ export function createWasm(mod: WasmModule): TRet<Uint8Array> {
         if (
           i.TAG.includes('.trunc_sat_') ||
           (i.TAG.startsWith('memory.') && !['memory.size', 'memory.grow'].includes(i.TAG)) ||
-          ['table.init', 'table.drop', 'table.copy', 'table.grow', 'table.size', 'table.fill'].includes(
-            i.TAG
-          )
+          [
+            'table.init',
+            'table.drop',
+            'table.copy',
+            'table.grow',
+            'table.size',
+            'table.fill',
+          ].includes(i.TAG)
         )
           return { TAG: 'FC', data: i };
         if (['loop', 'block', 'if'].includes(i.TAG)) {
@@ -1021,7 +1025,7 @@ export function createWasm(mod: WasmModule): TRet<Uint8Array> {
             { TAG: 'i32.const', data: BigInt.asIntN(32, BigInt(seg.offset)) } as any,
             { TAG: 'end', data: undefined },
           ],
-          bytes: seg.bytes as TRet<Uint8Array>,
+          bytes: seg.bytes,
         },
       });
     }
@@ -1034,5 +1038,5 @@ export function createWasm(mod: WasmModule): TRet<Uint8Array> {
   if (exports.length) sections.push({ TAG: 'exports', data: exports });
   if (code.length) sections.push({ TAG: 'code', data: code });
   if (data.length) sections.push({ TAG: 'data', data });
-  return wasmBinary.encode({ version: 1, sections }) as TRet<Uint8Array>;
+  return wasmBinary.encode({ version: 1, sections });
 }

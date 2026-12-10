@@ -1,4 +1,3 @@
-import type { TArg } from '@scure/base';
 import * as P from 'micro-packed';
 import { as, FnOp, toWasm, type CompilerOpts, type ModuleGraph } from './codegen.ts';
 import * as js from './js.ts';
@@ -1207,8 +1206,12 @@ function convert(
     const zero = u32x4.const(0);
     if (Array.isArray(value)) throw new Error('not supported');
     return [
-      f.op(toType, 'shuffle', [value, zero], { pattern: SIMDUtils.shuffleLanes(4, [0, 2, 4, 4], 32) }),
-      f.op(toType, 'shuffle', [value, zero], { pattern: SIMDUtils.shuffleLanes(4, [1, 3, 4, 4], 32) }),
+      f.op(toType, 'shuffle', [value, zero], {
+        pattern: SIMDUtils.shuffleLanes(4, [0, 2, 4, 4], 32),
+      }),
+      f.op(toType, 'shuffle', [value, zero], {
+        pattern: SIMDUtils.shuffleLanes(4, [1, 3, 4, 4], 32),
+      }),
     ];
   } else if (
     (fromType === 'u64x4' || fromType === 'i64x4') &&
@@ -1808,13 +1811,7 @@ export function genRuntimeTypes(): any {
     const mSimdWasm = js.exec(toWasm(mSimd, { optimize: false }));
     const tRes: any = {};
     // we cannot use vectorized stuff in args, so we have to write them to buffer
-    function call(
-      opName: string,
-      a?: TArg<Uint8Array>,
-      b?: TArg<Uint8Array>,
-      c?: TArg<Uint8Array>,
-      shift?: number
-    ) {
+    function call(opName: string, a?: Uint8Array, b?: Uint8Array, c?: Uint8Array, shift?: number) {
       const A = mSimdWasm.segments[`state_${typeName}.A`];
       const B = mSimdWasm.segments[`state_${typeName}.B`];
       const C = mSimdWasm.segments[`state_${typeName}.C`];
@@ -1829,7 +1826,7 @@ export function genRuntimeTypes(): any {
     }
     for (const op of opsForType(typeName)) {
       if (opsShifts.has(op))
-        tRes[op] = (value: TArg<Uint8Array>, shift: number) =>
+        tRes[op] = (value: Uint8Array, shift: number) =>
           call(op, value, undefined, undefined, shift);
       else if (opsVariadic.has(op) || ops2Arg.has(op))
         tRes[op] = (...args: any) => args.reduce((acc: any, i: any) => call(op, acc, i));

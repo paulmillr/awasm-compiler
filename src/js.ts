@@ -1,4 +1,4 @@
-import { base64, hex, type TArg } from '@scure/base';
+import { base64, hex } from '@scure/base';
 import * as P from 'micro-packed';
 import type { CompilerOpts } from './codegen.ts';
 import type { MemOpts } from './memory.ts';
@@ -71,7 +71,7 @@ export function genObject(obj: Record<string, any>, deep = true): string {
 export type Segments = Record<string, MemOpts>;
 
 const HEX_LINE_BYTES = 33;
-const hexLiteral = (code: TArg<Uint8Array>) =>
+const hexLiteral = (code: Uint8Array) =>
   chunks(hex.encode(code).match(/../g) || [], HEX_LINE_BYTES)
     .map((line) => line.join(' '))
     .join('\n');
@@ -223,7 +223,7 @@ const wrapped = (src: string) => !!(exprShape(src) & 1);
 
 const unwrap = (src: string) => {
   let res = src;
-  for (; wrapped(res); ) res = res.slice(1, -1);
+  for (; wrapped(res);) res = res.slice(1, -1);
   return res;
 };
 
@@ -1868,7 +1868,7 @@ const code = codeFn.toString();
  */
 export function wrapWASM(
   mod: WasmModule,
-  code: TArg<Uint8Array>,
+  code: Uint8Array,
   importEmbed: ImportEmbed,
   opts: CompilerOpts = {}
 ): string {
