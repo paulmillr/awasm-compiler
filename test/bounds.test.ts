@@ -1,6 +1,6 @@
 import { describe, it, should } from '@paulmillr/jsbt/test.js';
-import { deepStrictEqual, throws } from 'node:assert';
-import { toJs, toWasm } from '../src/codegen.ts';
+import { deepStrictEqual, ok, throws } from 'node:assert';
+import { ModuleGraph, toJs, toMod, toWasm } from '../src/codegen.ts';
 import { exec } from '../src/js.ts';
 import { array, Module } from '../src/module.ts';
 import { toRuntime } from '../src/runtime.ts';
@@ -164,5 +164,111 @@ describe('Memory view bounds', () => {
       deepStrictEqual(out.memory, before);
     });
   }
+
+  it('toRuntime traps on linear-memory OOB in fill/copyFrom instead of silently clamping', () => {
+    const mod = new Module('rtLinear')
+      .mem('buf', array('u32', {}, 4))
+      .fn('fillOob', ['u32', 'u32'], 'void', (f, start, len) => {
+        f.memory.buf.as8().slice(start).fill(0xaa, len);
+      })
+      .fn('copyOob', ['u32', 'u32', 'u32'], 'void', (f, dst, src, len) => {
+        f.memory.buf.as8().slice(dst).copyFrom(f.memory.buf.as8().slice(src), len);
+      });
+    const out = toRuntime(getRuntimeTypeMod, mod)();
+    out.fillOob(12, 4);
+    deepStrictEqual(out.segments.buf.slice(12), new Uint8Array(4).fill(0xaa));
+    const before = out.memory.slice();
+    // Previously Uint8Array.fill/copyWithin silently clamped start+len > 16.
+    throws(() => out.fillOob(12, 8), RangeError);
+    throws(() => out.fillOob(16, 1), RangeError);
+    throws(() => out.copyOob(12, 0, 8), RangeError);
+    throws(() => out.copyOob(0, 12, 8), RangeError);
+    deepStrictEqual(out.memory, before);
+  });
+
+  it('toRuntime honors checkBounds across segments before mutating memory', () => {
+    const mod = new Module('rtSegBounds')
+      .mem('a', array('u32', {}, 4))
+      .mem('b', array('u32', {}, 5))
+      .fn('readA', ['u32'], 'u32', (f, i) => f.memory.a[i].get())
+      .fn('writeA', ['u32'], 'void', (f, i) => void f.memory.a[i].set(f.types.u32.const(7)))
+      .fn('fillA', ['u32', 'u32'], 'void', (f, start, len) => {
+        f.memory.a.as8().slice(start).fill(9, len);
+      })
+      .fn('copyBA', ['u32', 'u32', 'u32'], 'void', (f, dst, src, len) => {
+        f.memory.b.as8().slice(dst).copyFrom(f.memory.a.as8().slice(src), len);
+      })
+      .fn('lanesB', ['u32'], 'void', (f, i) => {
+        const buf = f.memory.b.lanes(4);
+        buf[i].set(buf[0].get());
+      });
+    const out = toRuntime(getRuntimeTypeMod, mod, { checkBounds: true })();
+    out.writeA(3);
+    deepStrictEqual(out.readA(3), 7);
+    out.segments.b[0] = 42;
+    out.lanesB(1);
+    deepStrictEqual(out.segments.b[4], 42);
+    const before = out.memory.slice();
+    throws(() => out.readA(4), RangeError);
+    throws(() => out.writeA(4), RangeError);
+    throws(() => out.fillA(12, 8), RangeError);
+    throws(() => out.copyBA(0, 12, 8), RangeError);
+    throws(() => out.lanesB(2), RangeError);
+    deepStrictEqual(out.memory, before);
+  });
+
+  it('atomicOp barriers all memory segments like atomic.fence', () => {
+    const mod = new Module('atomicBarrier')
+      .mem('data', array('u32', {}, 4))
+      .mem('flag', array('u32', {}, 1))
+      .fn('releaseAndAcquire', [], 'u32', (f) => {
+        const { u32 } = f.types;
+        f.memory.data[0].set(u32.const(42));
+        f.memory.flag[0].atomics.store(u32.const(1));
+        const seen = f.memory.flag[0].atomics.load();
+        return u32.add(seen, f.memory.data[0].get());
+      });
+    const { memory } = toMod(mod, { useThreads: true });
+    const mg = new ModuleGraph(mod.name, memory, mod, { useThreads: true });
+    mg.addFn('releaseAndAcquire', mod.functions.releaseAndAcquire);
+    let dataStoreIdx: string | undefined;
+    let atomicStoreStrong: string[] | undefined;
+    let atomicLoadIdx: string | undefined;
+    let dataLoadStrong: string[] | undefined;
+    mg.ops.iter((node, idx) => {
+      if (node.kind !== 'op') return;
+      if (node.op === 'store' && node.opts.name === 'data') dataStoreIdx = idx;
+      if (node.op === 'atomic.store' && node.opts.name === 'flag')
+        atomicStoreStrong = node.opts.strong;
+      if (node.op === 'atomic.load' && node.opts.name === 'flag') atomicLoadIdx = idx;
+      if (node.op === 'load' && node.opts.name === 'data') dataLoadStrong = node.opts.strong;
+    });
+    ok(dataStoreIdx && atomicStoreStrong?.includes(dataStoreIdx));
+    ok(atomicLoadIdx && dataLoadStrong?.includes(atomicLoadIdx));
+  });
+
+  it('checkBounds traps on doN1 with count 0 across toWasm, toJs, and toRuntime', () => {
+    const mod = new Module('doN1Guard')
+      .mem('buf', array('u32', {}, 1))
+      .fn('run', ['u32'], 'u32', (f, n) => {
+        const { u32 } = f.types;
+        const [sum] = f.doN1([u32.const(0)], n, (_i, acc) => {
+          f.memory.buf[0].set(u32.add(f.memory.buf[0].get(), u32.const(1)));
+          return [u32.add(acc, u32.const(1))];
+        });
+        return sum;
+      });
+    for (const [out, err] of [
+      [exec(toWasm(mod, { checkBounds: true })), WebAssembly.RuntimeError],
+      [exec(toJs(mod, { checkBounds: true })), RangeError],
+      [toRuntime(getRuntimeTypeMod, mod, { checkBounds: true })(), RangeError],
+    ] as const) {
+      deepStrictEqual(out.run(1), 1);
+      deepStrictEqual(out.run(3), 3);
+      const before = out.memory.slice();
+      throws(() => out.run(0), err);
+      deepStrictEqual(out.memory, before);
+    }
+  });
 });
 should.runWhen(import.meta.url);

@@ -783,7 +783,12 @@ export function memoryProxy(
     const bounded = (next: ProxyContext, start: number | FnOp, len: number | FnOp) => {
       if (!f.opts?.checkBounds || view.spec.kind !== 'array') return next;
       const limit = view.spec.sizes[0];
-      if (typeof start === 'number' && typeof len === 'number' && typeof limit === 'number')
+      if (
+        !skipChecks &&
+        typeof start === 'number' &&
+        typeof len === 'number' &&
+        typeof limit === 'number'
+      )
         return next; // already checked by getRegionInfo/rangeView
       return { ...next, bounds: [...(next.bounds || []), { start, len, limit }] };
     };
@@ -1270,46 +1275,57 @@ export function memOps(
   }
 
   const atomicOp = (type: TypeName, op: string, width: 1 | 2 | 4 | undefined, ...args: FnOp[]) => {
-    if (op === 'fence') {
-      const fRoot = f.getCurFn().node;
+    const fRoot = f.getCurFn().node;
+    const memNames = new Set([
+      ...Object.keys((f.ops.root as any).memory || {}),
+      ...Object.keys(fRoot.memOps),
+    ]);
+    const collectAllMem = () => {
       const strong: string[] = [];
       const weak: string[] = [];
-      const memNames = new Set([
-        ...Object.keys((f.ops.root as any).memory || {}),
-        ...Object.keys(fRoot.memOps),
-      ]);
       for (const segName of memNames) {
         if (!fRoot.memOps[segName]) fRoot.memOps[segName] = { reads: [] };
         const ms = fRoot.memOps[segName];
         if (ms.write !== undefined) strong.push(ms.write);
         for (const r of ms.reads) weak.push(f.ops.weak(r));
       }
+      return { strong, weak };
+    };
+    const barrierAllMem = (idx: string) => {
+      for (const segName of memNames) {
+        fRoot.memOps[segName].write = idx;
+        fRoot.memOps[segName].reads = [];
+      }
+    };
+    if (op === 'fence') {
+      const { strong, weak } = collectAllMem();
       const res = f.op('i32', 'atomic.fence', [], {
         strong,
         weak,
         isMut: true,
       });
-      for (const segName of memNames) {
-        fRoot.memOps[segName].write = res.idx;
-        fRoot.memOps[segName].reads = [];
-      }
+      barrierAllMem(res.idx);
       return res;
     }
     if (f.opts.checkBounds) checkAccess(f, name, region, pos, width ?? sizeof(type));
     const o = memOpts(name, pos);
+    memNames.add(name);
+    const { strong, weak } = collectAllMem();
     let opName = `atomic.${op}`;
     if (width !== undefined) {
       opName += `${width * 8}`;
       if (op !== 'store') opName += '_u';
     }
+    // WASM atomics have seq_cst semantics across linear memory; link all segments so compiler
+    // passes cannot reorder non-atomic accesses in other segments across an atomic sync op.
     const res = f.op(type, opName, [o.pos, ...args], {
       ...o.opts,
-      weak: o.ms.reads.map((i) => f.ops.weak(i)),
+      strong,
+      weak,
       isMut: true,
       align: width !== undefined ? wasmAlign(width) : wasmAlign(sizeof(type)),
     });
-    o.ms.write = res.idx;
-    o.ms.reads = [];
+    barrierAllMem(res.idx);
     return res;
   };
   function getMut(type: TypeName) {

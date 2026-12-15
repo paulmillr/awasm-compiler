@@ -486,7 +486,12 @@ const getPosLanes = (region: any, pos?: number) => {
  * Runtime version of 'memory.ts/memOps'
  */
 function memOps(
-  { view, buf }: { view: DataView; buf: Uint8Array },
+  {
+    view,
+    buf,
+    segments,
+    checkBounds,
+  }: { view: DataView; buf: Uint8Array; segments?: Record<string, any>; checkBounds?: boolean },
   f: ModuleGraph,
   name: string,
   region: any,
@@ -494,10 +499,66 @@ function memOps(
 ): any {
   const res: Record<string, any> = { name, path, region };
   const { i64 } = f.types;
+  const checkLinear = (pos: number, len: number) => {
+    if (
+      !Number.isSafeInteger(pos) ||
+      !Number.isSafeInteger(len) ||
+      pos < 0 ||
+      len < 0 ||
+      pos + len > buf.length
+    )
+      throw new RangeError(
+        `runtime memory access out of bounds: pos=${pos} len=${len} size=${buf.length}`
+      );
+  };
+  const checkBoundsAccess = (
+    segName: string,
+    pos: number,
+    len: number,
+    maxLen?: number,
+    bounds?: Array<{ start: any; len: any; limit: any }>
+  ) => {
+    checkLinear(pos, len);
+    if (!checkBounds) return;
+    if (bounds) {
+      for (const b of bounds) {
+        if (
+          typeof b.start === 'number' &&
+          typeof b.len === 'number' &&
+          typeof b.limit === 'number' &&
+          (!Number.isSafeInteger(b.start) ||
+            !Number.isSafeInteger(b.len) ||
+            b.start < 0 ||
+            b.len < 0 ||
+            b.start + b.len > b.limit)
+        )
+          throw new RangeError(
+            `runtime memory access out of bounds: segment=${segName} idx=${b.start} len=${b.len} limit=${b.limit}`
+          );
+      }
+    }
+    const seg = segments?.[segName];
+    if (seg && (pos < seg.pos || pos + len > seg.pos + seg.paddedSize))
+      throw new RangeError(
+        `runtime memory access out of bounds: segment=${segName} pos=${pos} len=${len} bounds=[${seg.pos}, ${seg.pos + seg.paddedSize}]`
+      );
+    if (maxLen !== undefined && len > maxLen)
+      throw new RangeError(
+        `runtime memory access out of bounds: segment=${segName} len=${len} > region=${maxLen}`
+      );
+  };
 
   function load(type: TypeName, pos: number, opts: any = {}, swapEndianess = false): any {
     // 1. Scalar Path
     if (types.ScalarType.has(type)) {
+      if (checkBounds)
+        checkBoundsAccess(
+          name,
+          pos,
+          opts.size ? opts.size / 8 : types.sizeof(type),
+          undefined,
+          region.bounds
+        );
       const isSigned = SignedType.has(type);
       let res;
       if (opts.size === 8 && isSigned) res = view.getInt8(pos);
@@ -543,6 +604,14 @@ function memOps(
   function store(type: TypeName, pos: number, val: any, opts: any = {}, swapEndianess = false) {
     // 1. Scalar Path
     if (types.ScalarType.has(type)) {
+      if (checkBounds)
+        checkBoundsAccess(
+          name,
+          pos,
+          opts.size ? opts.size / 8 : types.sizeof(type),
+          undefined,
+          region.bounds
+        );
       if (type === 'i64' || type === 'u64') {
         if (opts.size === 8 || opts.size === 16 || opts.size === 32) val = val.r0;
         else {
@@ -572,6 +641,11 @@ function memOps(
     const lanes = types.lanesOf(type);
     const scalarType = types.ScalarOf(type);
     const step = types.sizeof(scalarType);
+    if (checkBounds) {
+      const width = opts.size ? opts.size / 8 : types.sizeof(scalarType);
+      for (let i = 0; i < lanes; i++)
+        checkBoundsAccess(name, pos + i * step, width, undefined, region.bounds);
+    }
     for (let i = 0; i < lanes; i++) store(scalarType, pos + i * step, val[i], opts, swapEndianess);
   }
 
@@ -626,8 +700,14 @@ function memOps(
         if (lanes === 1)
           return void store(type, offsets[0] as number, value, { ...opts, size }, swapEndianess);
         const vals = Array.isArray(value) ? value : Array(lanes).fill(value);
+        const elemType = laneType || type;
+        if (checkBounds) {
+          const width = size ? size / 8 : types.sizeof(elemType);
+          for (let i = 0; i < lanes; i++)
+            checkBoundsAccess(name, offsets[i] as number, width, undefined, region.bounds);
+        }
         for (let i = 0; i < lanes; i++) {
-          store(laneType || type, offsets[i] as number, vals[i], { ...opts, size }, swapEndianess);
+          store(elemType, offsets[i] as number, vals[i], { ...opts, size }, swapEndianess);
         }
       },
     };
@@ -718,20 +798,31 @@ function memOps(
     const width = { 1: 8, 2: 16, 4: 32 }[byteWidth as 1 | 2 | 4];
     if (byteWidth === 1) {
       Object.assign(res, {
-        copyFrom({ region: srcRegion }: any, len?: number) {
+        copyFrom({ region: srcRegion, name: srcName }: any, len?: number) {
           const srcOffsets = getPosLanes(srcRegion);
           const dstOffsets = getPosLanes(region);
           if (srcOffsets.length !== dstOffsets.length && srcOffsets.length !== 1)
             throw new Error('wrong offsets length');
           if (len === undefined) len = Math.min(region.size as number, srcRegion.size as number);
+          const srcMax = typeof srcRegion.size === 'number' ? srcRegion.size : undefined;
+          const dstMax = typeof region.size === 'number' ? region.size : undefined;
+          for (let i = 0; i < dstOffsets.length; i++) {
+            const srcOffset = (srcOffsets.length === 1 ? srcOffsets[0] : srcOffsets[i]) as number;
+            checkBoundsAccess(srcName, srcOffset, len, srcMax, srcRegion.bounds);
+            checkBoundsAccess(name, dstOffsets[i], len, dstMax, region.bounds);
+          }
           for (let i = 0; i < dstOffsets.length; i++) {
             const srcOffset = (srcOffsets.length === 1 ? srcOffsets[0] : srcOffsets[i]) as number;
             buf.copyWithin(dstOffsets[i], srcOffset, srcOffset + len);
           }
         },
         fill(value: number, len?: number) {
+          const limit = len === undefined ? region.paddedSize : region.size;
           if (len === undefined) len = region.paddedSize as number;
           const offsets = getPosLanes(region);
+          const maxLen = typeof limit === 'number' ? limit : undefined;
+          for (const pos of offsets)
+            checkBoundsAccess(name, pos, len as number, maxLen, region.bounds);
           for (const pos of offsets) buf.fill(value, pos, pos + (len as number));
         },
         zero: (len?: number) => res.fill(0, len),
@@ -889,7 +980,13 @@ function memOps(
 /**
  * Runtime version of 'codegen.ts/genScope'
  */
-function genScope(typeMod: any, _mod: Module, memoryExport: Uint8Array, segments: any) {
+function genScope(
+  typeMod: any,
+  _mod: Module,
+  memoryExport: Uint8Array,
+  segments: any,
+  opts: CompilerOpts = {}
+) {
   const isBr = (e: any): e is BrSentinel => !!e && e.__br === 1;
   type BrSentinel = { __br: 1; depth: number | string; values: any[] };
   const mkBr = (depth: number | string, values: any[]): BrSentinel => ({ __br: 1, depth, values });
@@ -1084,6 +1181,8 @@ function genScope(typeMod: any, _mod: Module, memoryExport: Uint8Array, segments
       body: (cnt: number, ...s: State) => State,
       label?: string
     ) {
+      if (opts.checkBounds && (N >>> 0) < 1)
+        throw new RangeError(`doN1: expected count >= 1, got ${N}`);
       let cnt = 0;
       const width = state.length;
       for (;;) {
@@ -1117,12 +1216,18 @@ function genScope(typeMod: any, _mod: Module, memoryExport: Uint8Array, segments
       return cond ? asState(ifBody(...state)) : asState(elseBody(...state));
     },
   };
+  const memScope = Object.assign(Object.create(scope), { opts });
   for (const name in segments)
     scope.memory[name] = memoryProxy(
-      scope as any,
+      memScope,
       name,
       segments[name].pre,
-      memOps.bind(null, { view: new DataView(memoryExport.buffer), buf: memoryExport }) as any,
+      memOps.bind(null, {
+        view: new DataView(memoryExport.buffer),
+        buf: memoryExport,
+        segments,
+        checkBounds: !!opts.checkBounds,
+      }) as any,
       true
     );
 
@@ -1191,7 +1296,7 @@ export function toRuntime(
   for (const seg of data) memoryU8.set(seg.bytes, seg.offset);
   const functions: any = {};
   const exports: any = {};
-  const scope = genScope(typeMod, mod, memoryU8, memory);
+  const scope = genScope(typeMod, mod, memoryU8, memory, _opts);
   for (const name in mod.functions) {
     const { inputs, cb, batch, import: isImport, export: fnExport } = mod.functions[name];
     if (isImport) {

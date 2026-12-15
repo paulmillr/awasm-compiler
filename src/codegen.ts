@@ -572,6 +572,31 @@ function genScope(
     ): State {
       const { u32 } = this.types;
       if (typeof N === 'number') N = u32.const(N);
+      if (mg.opts.checkBounds) {
+        const root = mg.getCurFn().node;
+        const memNames = new Set([
+          ...Object.keys(as(mg.ops.root, 'module').memory),
+          ...Object.keys(root.memOps),
+        ]);
+        const strong: string[] = [];
+        const weak: string[] = [];
+        for (const k of memNames) {
+          if (!root.memOps[k]) root.memOps[k] = { reads: [] };
+          const ms = root.memOps[k];
+          if (ms.write !== undefined) strong.push(ms.write);
+          for (const r of ms.reads) weak.push(mg.ops.weak(r));
+        }
+        const guard = mg.op('i32', 'checkBounds', [u32.eqz(N)], {
+          name: 'doN1',
+          strong,
+          weak,
+          isMut: true,
+        });
+        for (const k of memNames) {
+          root.memOps[k].write = guard.idx;
+          root.memOps[k].reads = [];
+        }
+      }
       const [_, ...res] = this.doWhile<[FnOp, ...State]>(
         [u32.const(0), ...state], // i = 0
         (i, ..._state) => u32.lt(i, N), // i<N
@@ -2650,15 +2675,16 @@ function checkFn(fn: ModuleGraph, final = false) {
       for (const u of users) console.error('USER', u, fn.ops.get(u));
       throw new Error('virtual node');
     }
-    if (node.op === 'atomic.fence') {
+    if (node.op.includes('atomic')) {
       for (const k in as(fn.ops.root, 'module').memory) checkStore(node, idx, k);
       return;
     }
-    if (node.op.includes('atomic')) checkStore(node, idx, node.opts.name);
     if (!['load', 'store', 'call', 'checkBounds', 'fill', 'copy', 'br', 'br_if'].includes(node.op))
       return;
     if (node.op === 'load') checkLoad(node, idx, node.opts.name);
-    else if (['store', 'fill', 'checkBounds'].includes(node.op))
+    else if (node.op === 'checkBounds' && node.opts.name === 'doN1') {
+      for (const k in as(fn.ops.root, 'module').memory) checkStore(node, idx, k);
+    } else if (['store', 'fill', 'checkBounds'].includes(node.op))
       checkStore(node, idx, node.opts.name);
     else if (['call', 'br', 'br_if'].includes(node.op)) {
       for (const k in as(fn.ops.root, 'module').memory) checkStore(node, idx, k);
