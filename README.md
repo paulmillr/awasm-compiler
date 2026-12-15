@@ -962,13 +962,18 @@ const mod = new Module('symbolic_index')
   });
 ```
 
-**No bounds checking:** There are no runtime bounds checks for symbolic/dynamic indices. WASM may trap on significantly out-of-bounds access (page faults), but JS will silently read/write garbage or return undefined. The only guaranteed error is WASM trap on division by zero.
+**Debugging bounds.** Dynamic indices are unchecked by default. An access beyond a segment can still be inside linear memory and silently read or overwrite another segment. Enable checks during testing with `toWasm(mod, { checkBounds: true })` or `toJs(mod, { checkBounds: true })`. Invalid accesses trap in Wasm and throw a `RangeError` in generated JavaScript.
+
+Checks run when the view is accessed. They cover indices, declared ranges, byte widths, SIMD lanes, atomic operations, fills and both sides of copies. Physical segment bounds include alignment padding for vectorized operations. A symbolic leading reshape dimension can serve as a batch offset placeholder, so the allocated segment bounds that dimension. The checks apply to generated code only. Use single-threaded builds when debugging traps so that other workers cannot be left waiting.
 
 ### Views
 
+Both `.range(start, length)` and `.slice(start, end)` return views into the original memory. For example, `buf.slice(3, 5)` covers elements 3 and 4, exactly like `buf.range(3, 2)`. Slice indices count elements along the first dimension and must satisfy `0 <= start <= end <= length`. The defaults are zero and the dimension length. An empty slice at the end is valid. Use `buf.as8().slice(start, end)` for byte offsets.
+
 | Method                 | Description               |
 | ---------------------- | ------------------------- |
-| `.range(start?, len?)` | Slice to subrange         |
+| `.range(start?, len?)` | Start and element count  |
+| `.slice(start?, end?)` | Start and exclusive end  |
 | `.reshape(...sizes)`   | Reinterpret dimensions    |
 | `.flat()`              | Flatten to 1D             |
 | `.as(type)`            | Reinterpret element type  |
@@ -1239,7 +1244,8 @@ const mod = new Module('control')
 | `.field`         | struct     | Access field         |
 | `.get()`         | any        | Load value(s)        |
 | `.set(v)`        | any        | Store value(s)       |
-| `.range(s,l)`    | array      | Slice view           |
+| `.range(s,l)`    | array      | Start and length     |
+| `.slice(s,e)`    | array      | Start, exclusive end |
 | `.reshape(...s)` | array      | Reshape view         |
 | `.flat()`        | array      | Flatten to 1D        |
 | `.as(type)`      | array      | Reinterpret type     |

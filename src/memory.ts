@@ -539,6 +539,7 @@ export const PosExpr: PosExprAPI = /* @__PURE__ */ deepFreeze({
 } as const);
 
 type View = RegionExpr & {
+  openDimension?: boolean;
   idx(path: number | string | FnOp): View;
 };
 
@@ -739,9 +740,17 @@ function reshapeView(
         `reshapeView: wrong total amount of elements: ${newCount}, expected ${region.count}`
       );
   }
-  return basicView(f, checkRegion({ ...region, spec: { ...spec, sizes } } as any), skipChecks);
+  const view = basicView(
+    f,
+    checkRegion({ ...region, spec: { ...spec, sizes } } as any),
+    skipChecks
+  );
+  if (f.opts?.checkBounds) view.openDimension = typeof sizes[0] !== 'number';
+  return view;
 }
+type Bound = { start: number | FnOp; len: number | FnOp; limit: MulExpr };
 type ProxyContext = {
+  bounds?: Bound[];
   lanes?: {
     lanes: number;
     offset?: MulExpr;
@@ -769,10 +778,21 @@ export function memoryProxy(
     if (!path) throw new Error('empty path');
     const region = omit(view, 'idx', 'align', 'alignEnd', 'inner', 'fields');
     const handle = memOpsFn(f, name, { ...region, ...ctx } as any, path);
+    // Keep view constraints on the handle so a conditional access checks them
+    // inside its branch, even when the handle was constructed outside it.
+    const bounded = (next: ProxyContext, start: number | FnOp, len: number | FnOp) => {
+      if (!f.opts?.checkBounds || view.spec.kind !== 'array') return next;
+      const limit = view.spec.sizes[0];
+      if (typeof start === 'number' && typeof len === 'number' && typeof limit === 'number')
+        return next; // already checked by getRegionInfo/rangeView
+      return { ...next, bounds: [...(next.bounds || []), { start, len, limit }] };
+    };
+    const range = (pos?: number | FnOp, len?: number | FnOp) => {
+      const sub = rangeView(f, view, pos, len, skipChecks);
+      return mk(sub, path, len === undefined ? ctx : bounded(ctx, pos ?? 0, len));
+    };
     Object.assign(handle, {
-      range: (pos?: number | FnOp, len?: number) => {
-        return mk(rangeView(f, view, pos, len, skipChecks), path, ctx);
-      },
+      range,
       length: region.spec.kind === 'array' && region.spec.sizes![0],
       reshape: (...sizes: any[]) => {
         if (region.spec.kind !== 'array')
@@ -795,6 +815,18 @@ export function memoryProxy(
         mk(byteView(f, view, byteSize, type, skipChecks), path, ctx);
     }
     if (region.spec.kind === 'array') {
+      const limit = region.spec.sizes[0];
+      handle.slice = (start: number | FnOp = 0, end: number | FnOp = limit) => {
+        if (
+          typeof end === 'number' &&
+          (!Number.isSafeInteger(end) || end < 0 || (typeof limit === 'number' && end > limit))
+        )
+          throw new RangeError('slice: invalid end');
+        if (typeof start === 'number' && typeof end === 'number') return range(start, end - start);
+        const { u32 } = f.types;
+        const len = u32.sub(PosExpr.evalSymSize(f, end), PosExpr.evalSymSize(f, start));
+        return range(start, len);
+      };
       // TODO: fix
       function dimsTotal(dims: readonly number[]): number {
         let t = 1;
@@ -926,6 +958,14 @@ export function memoryProxy(
           );
           curCtx = { ...ctx, lanes: { ...ctx.lanes, offset } };
         }
+        // A symbolic leading reshape dimension can be a batch offset placeholder.
+        // Its physical extent is still checked against the segment at access time.
+        if (typeof idx !== 'string' && !view.openDimension)
+          curCtx = bounded(
+            curCtx,
+            idx,
+            ctx.lanes && ctx.lanes.offset === undefined ? ctx.lanes.lanes : 1
+          );
         return mk(view.idx(idx), path.concat(idx), curCtx);
       },
       set() {
@@ -941,6 +981,98 @@ export function memoryProxy(
 }
 
 type RegionFull = RegionExpr & ProxyContext;
+
+// Treat a guard as a write barrier on its segment. This keeps it ahead of the
+// access through scheduling, dead-load removal and backend-specific lowering.
+function checkAccess(
+  f: ModuleGraph,
+  name: string,
+  region: RegionFull,
+  pos: FnOp | number,
+  width: FnOp | number,
+  bulkLimit?: MulExpr
+) {
+  const { u32 } = f.types;
+  const root = f.ops.root;
+  if (root.kind !== 'module') throw new Error('Expected module root');
+  const { pos: base, paddedSize: capacity } = root.memory[name].pre;
+  if (typeof base !== 'number') throw new Error('Expected static segment address');
+  const invalid: FnOp[] = [];
+  const sym = (x: number | FnOp) => (typeof x === 'number' ? u32.const(x) : x);
+  const span = (start: number | FnOp, len: number | FnOp, limit: number | FnOp) => {
+    if (typeof len === 'number' && (!Number.isSafeInteger(len) || len < 0 || len > 0xffffffff))
+      throw new RangeError('Invalid memory length');
+    if (typeof start === 'number' && typeof len === 'number' && typeof limit === 'number') {
+      if (start < 0 || start + len > limit) invalid.push(u32.const(1));
+      return;
+    }
+    const a = sym(start),
+      n = sym(len),
+      max = sym(limit);
+    // Do not add start + length in wasm32, where the sum can wrap.
+    invalid.push(u32.gt(a, max), u32.gt(n, u32.sub(max, a)));
+  };
+  // Check products before reducing them to a wasm32 address. For example
+  // index 2**30 into u32[] must not alias element zero.
+  const product = (expr: MulExpr): number | FnOp => {
+    if (!Array.isArray(expr)) return expr;
+    let value: number | FnOp = 1;
+    for (const factor of expr) {
+      if (value === 1) {
+        value = factor;
+        continue;
+      }
+      const x = sym(value),
+        y = sym(factor);
+      const max =
+        typeof value === 'number'
+          ? u32.const(Math.floor(0xffffffff / value))
+          : u32.div(u32.const(0xffffffff), u32.select(x, x, u32.const(1)));
+      invalid.push(u32.gt(y, max));
+      value = u32.mul(x, y);
+    }
+    return value;
+  };
+  for (const { start, len, limit } of region.bounds || []) span(start, len, product(limit));
+  if (bulkLimit !== undefined) span(0, width, product(bulkLimit));
+  let last = region.pos;
+  if (region.lanes?.offset !== undefined)
+    last = PosExpr.add(last, PosExpr.term(region.lanes.lanes - 1, region.lanes.offset));
+  if (typeof last === 'number') {
+    if (region.lanes) span(last - base, width, capacity);
+  } else {
+    // All byte displacement terms are unsigned. Subtract each one from the
+    // available space to catch overflow even when the final address wraps.
+    const available = capacity - (last.base - base);
+    if (available < 0) invalid.push(u32.const(1));
+    let remaining = u32.const(Math.max(0, available));
+    const consume = (term: MulExpr) => {
+      const n = sym(product(term));
+      invalid.push(u32.gt(n, remaining));
+      remaining = u32.sub(remaining, n);
+    };
+    for (const term of last.baseMul) consume(term);
+    for (let i = 0; i < last.syms.length; i++) consume(PosExpr.mul(last.syms[i], last.coeffs[i]));
+    invalid.push(u32.gt(sym(width), remaining));
+  }
+  span(typeof pos === 'number' ? pos - base : u32.sub(pos, sym(base)), width, capacity);
+  if (!invalid.length) return;
+  const mem = f.getCurFn().node.memOps;
+  const ms = (mem[name] ??= { reads: [] });
+  const guard = f.op(
+    'i32',
+    'checkBounds',
+    [invalid.length === 1 ? invalid[0] : u32.or(...invalid)],
+    {
+      name,
+      strong: ms.write === undefined ? [] : [ms.write],
+      weak: ms.reads.map((i) => f.ops.weak(i)),
+      isMut: true,
+    }
+  );
+  ms.write = guard.idx;
+  ms.reads = [];
+}
 
 /**
  * Creates load/store helpers for one memory region path.
@@ -1017,6 +1149,8 @@ export function memOps(
     return { pos, opts: _opts, ms };
   }
   function load(type: TypeName, pos: FnOp | number, opts: any = {}) {
+    if (f.opts.checkBounds)
+      checkAccess(f, name, region, pos, opts.size ? opts.size / 8 : sizeof(type));
     const o = memOpts(name, pos, opts);
     const res = f.op(type, 'load', [o.pos], o.opts);
     if (!o.ms.reads.includes(res.idx)) o.ms.reads.push(res.idx);
@@ -1028,6 +1162,8 @@ export function memOps(
     return true;
   };
   function store(type: TypeName, pos: FnOp | number, value: FnOp, opts: any = {}) {
+    if (f.opts.checkBounds)
+      checkAccess(f, name, region, pos, opts.size ? opts.size / 8 : sizeof(type));
     const o = memOpts(name, pos, opts);
     const writeOpts = {
       ...o.opts,
@@ -1159,6 +1295,7 @@ export function memOps(
       }
       return res;
     }
+    if (f.opts.checkBounds) checkAccess(f, name, region, pos, width ?? sizeof(type));
     const o = memOpts(name, pos);
     let opName = `atomic.${op}`;
     if (width !== undefined) {
@@ -1235,12 +1372,20 @@ export function memOps(
           if (!fRoot.memOps[dstName]) fRoot.memOps[dstName] = { reads: [] };
           const msDst = fRoot.memOps[dstName];
           if (len === undefined) {
-            if (typeof region.size !== 'number' || typeof srcRegion.size !== 'number') {
-              throw new Error('symbolic not supported');
-            }
-            len = Math.min(region.size, srcRegion.size);
+            len =
+              typeof region.size === 'number' && typeof srcRegion.size === 'number'
+                ? Math.min(region.size, srcRegion.size)
+                : u32.min(
+                    PosExpr.evalSymSize(f, region.size),
+                    PosExpr.evalSymSize(f, srcRegion.size)
+                  );
           }
-          // Len
+          if (f.opts.checkBounds) {
+            for (const { pos } of srcOffsets)
+              checkAccess(f, srcName, srcRegion, pos, len, srcRegion.size);
+            for (const { pos } of dstOffsets)
+              checkAccess(f, dstName, region, pos, len, region.size);
+          }
           const res = [];
           for (let i = 0; i < dstOffsets.length; i++) {
             const dstOffset = dstOffsets[i].pos;
@@ -1265,10 +1410,13 @@ export function memOps(
         fill(value: FnOp | number, len?: FnOp | number) {
           const root = f.getCurFn().node;
           if (!root.memOps[name]) root.memOps[name] = { reads: [] };
+          const limit = len === undefined ? region.paddedSize : region.size;
           if (len === undefined) len = PosExpr.evalSymSize(f, region.paddedSize);
           const offsets = getPosLanes(region);
           const res = [];
           const ms = root.memOps[name];
+          if (f.opts.checkBounds)
+            for (const { pos } of offsets) checkAccess(f, name, region, pos, len, limit);
           for (const { pos } of offsets) {
             const resOp = f.op('i32', 'fill', [posSym(pos), posSym(value), posSym(len)], {
               weak: ms.reads.map((i) => f.ops.weak(i)),

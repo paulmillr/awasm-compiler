@@ -384,7 +384,10 @@ type MemArray<E extends ArraySpec> = {
     ...sizes: S
   ): ResolveMem<ArraySpec<E['type'], { [K in keyof S]: S[K] extends number ? S[K] : number }>>;
   flat(): ResolveMem<ArraySpec<E['type'], [number]>>;
-  range(pos?: number | Addr, len?: Addr): MemArray<E>;
+  /** A view of len elements starting at pos. */
+  range(pos?: Addr, len?: Addr): MemArray<E>;
+  /** A view of the first dimension from start (inclusive) to end (exclusive). */
+  slice(start?: Addr, end?: Addr): MemArray<E>;
   as<T extends TypeName>(type: T): MemArray<ArraySpec<ScalarSpec<T, unknown>, E['sizes']>>;
   as8<T extends IntType = 'u32'>(
     type?: T

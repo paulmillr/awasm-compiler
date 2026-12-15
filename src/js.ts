@@ -710,6 +710,9 @@ function processInstructions(
     // JS output keeps const typed-array views for performance; grow replaces or
     // detaches the backing buffer, so silently emitting it would leave stale views.
     throw new Error('memory.grow is not supported by JS output with fixed-size memory views');
+  } else if (instr.TAG === 'checkBounds') {
+    const message = JSON.stringify('Memory access out of bounds in ' + instr.data);
+    return `if (${stack.pop()!}) throw new RangeError(${message})`;
   } else if (instr.TAG === 'memory.fill') {
     const len = U32(stack.pop()!);
     const value = stack.pop()!;
