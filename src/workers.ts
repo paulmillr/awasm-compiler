@@ -339,8 +339,9 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                 (_w) => {
                   const total64 = u64.mul(u64.fromN('u32', len), u64.fromN('u32', perBatch));
                   const heavyPt64 = u64.shl(u64.fromN('u32', perThread), 2);
-                  const heavyW = u64.toN('u32', u64.div(total64, heavyPt64));
-                  return [u32.max(spinCap, u32.min(wantThreads, heavyW))];
+                  const heavyW64 = u64.div(total64, heavyPt64);
+                  const heavyW = u64.toN('u32', u64.min(u64.fromN('u32', wantThreads), heavyW64));
+                  return [u32.max(spinCap, heavyW)];
                 }
               );
 
@@ -382,7 +383,8 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                 (_m, _l) => {
                   const participants = u32.select(offloadMain, need, u32.add(need, u32.const(1)));
                   const end = u32.add(pos, len);
-                  const curGen = u32.add(ctrl[CTRL_GEN].get(), u32.const(1));
+                  const nextGen = u32.add(ctrl[CTRL_GEN].get(), u32.const(1));
+                  const curGen = u32.select(u32.eqz(nextGen), u32.const(1), nextGen);
                   const totalUnits = ceilDiv(len, unitSize);
                   // Use dynamic tile work-stealing when >= 2 units per participant exist, OR
                   // during offload when totalUnits > participants so main in _worker_join and
