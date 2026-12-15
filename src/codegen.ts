@@ -1347,9 +1347,13 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       }
       return { constOnly: cost === 0, cost, len: list.length, simple };
     };
+    const isAtomicMem =
+      n.kind === 'op' &&
+      n.op.startsWith('atomic') &&
+      !['atomic.fence', 'atomic.pause'].includes(n.op);
     const scheduleVariadic =
       isOp(n) && types.IntType.has(n.type) && types.opsVariadic.has(n.op) && argIdxs.length > 2;
-    if (!scheduleVariadic) pushOps(argInstrs.flat());
+    if (!scheduleVariadic && !isAtomicMem) pushOps(argInstrs.flat());
     let isVoid = false;
 
     const parentNode = as(fn.ops.get(utils.Path.parent(idx).parent), 'function', 'loop', 'block');
@@ -1663,8 +1667,40 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     } else if (n.kind === 'op' && n.op.startsWith('atomic')) {
       if (['atomic.fence', 'atomic.pause'].includes(n.op) || n.op.includes('store')) isVoid = true;
       let data;
-      if (!['atomic.fence', 'atomic.pause'].includes(n.op)) {
+      if (isAtomicMem) {
         data = getMemArg(n);
+        let addrOps = argInstrs[0];
+        if (opts.lowerWasm) {
+          // Node 22 V8 Liftoff miscompiles atomic ops (store/and/or/xor) when the effective
+          // immediate offset (including a folded i32.const address) is >= 2^31.
+          const addrList = Array.isArray(addrOps) ? addrOps : [addrOps];
+          const isConstAddr = addrList.length === 1 && addrList[0].TAG === 'i32.const';
+          const staticAddr = isConstAddr ? Number(addrList[0].data) >>> 0 : undefined;
+          if (staticAddr !== undefined) {
+            const eff = staticAddr + data.offset;
+            if (eff >= 0x80000000 && eff <= 0xffffffff) {
+              // Split into two non-zero i32.consts + i32.add so Liftoff keeps the address in a
+              // register instead of folding it back into a >= 2^31 immediate offset.
+              const hi = 0x40000000;
+              const lo = (eff - hi) | 0;
+              addrOps = [
+                { TAG: 'i32.const', data: BigInt(hi) },
+                { TAG: 'i32.const', data: BigInt(lo) },
+                { TAG: 'i32.add' },
+              ];
+              data = { ...data, offset: 0 };
+            }
+          } else if (data.offset >= 0x80000000) {
+            addrOps = [
+              ...addrList,
+              { TAG: 'i32.const', data: BigInt(data.offset | 0) },
+              { TAG: 'i32.add' },
+            ];
+            data = { ...data, offset: 0 };
+          }
+        }
+        pushOps(addrOps);
+        for (let i = 1; i < argInstrs.length; i++) pushOps(argInstrs[i]);
       }
       if (['atomic.fence', 'atomic.pause', 'atomic.notify'].includes(n.op)) {
         ops.push({ TAG: n.op, data });
@@ -2664,24 +2700,36 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
   // - we can re-order reads and remove them
   // - write always exist and won't be removed from graph
   // - write position is always the same
-  const memory: Record<string, any> = {};
-  const data: { offset: number; bytes: Uint8Array }[] = [];
-  let memPos = 0;
-  for (const [name, def] of Object.entries(mod.memory) as any) {
-    if (def.kind) {
-      if (memory[name]) throw new Error('memory already defined');
-      const spec = def.opts.batch ? (array as any)(def, {}, BATCH_SIZE) : def;
-      const { pos, opts, pre } = allocateMemSpec(memPos, spec);
-      memory[name] = { ...opts, pre };
-      if (def.init !== undefined) {
-        if (def.init.length > opts.size)
-          throw new RangeError(
-            `memory "${name}" init length ${def.init.length} exceeds segment size ${opts.size}`
-          );
-        if (def.init.length > 0) data.push({ offset: opts.pos, bytes: new Uint8Array(def.init) });
+  const layoutMemory = (entries: [string, any][]) => {
+    const memory: Record<string, any> = {};
+    const data: { offset: number; bytes: Uint8Array }[] = [];
+    let memPos = 0;
+    for (const [name, def] of entries) {
+      if (def.kind) {
+        if (memory[name]) throw new Error('memory already defined');
+        const spec = def.opts.batch ? (array as any)(def, {}, BATCH_SIZE) : def;
+        const { pos, opts, pre } = allocateMemSpec(memPos, spec);
+        memory[name] = { ...opts, pre };
+        if (def.init !== undefined) {
+          if (def.init.length > opts.size)
+            throw new RangeError(
+              `memory "${name}" init length ${def.init.length} exceeds segment size ${opts.size}`
+            );
+          if (def.init.length > 0) data.push({ offset: opts.pos, bytes: new Uint8Array(def.init) });
+        }
+        memPos = pos;
       }
-      memPos = pos;
     }
+    return { memory, data, memPos };
+  };
+  const memEntries = Object.entries(mod.memory) as [string, any][];
+  let { memory, data, memPos } = layoutMemory(memEntries);
+  // Node 22 V8 Liftoff miscompiles atomic ops at offsets >= 2^31.
+  // If `_worker` would reach >= 2 GiB, place it first so worker atomics stay at low offsets.
+  if (memory._worker && memory._worker.pos + memory._worker.size >= 0x80000000) {
+    const workerEntry = memEntries.find(([name]) => name === '_worker')!;
+    const reordered = [workerEntry, ...memEntries.filter(([name]) => name !== '_worker')];
+    ({ memory, data, memPos } = layoutMemory(reordered));
   }
   const moduleNode = new ModuleGraph(mod.name, memory, mod, opts);
   const normFnTypes = (lst: TypeName[]) => {
