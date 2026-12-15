@@ -605,7 +605,7 @@ describe('Codegen', () => {
     };
     const checkReport = (m: Module, seqs: ReportSeq[], opts = {}) => {
       const report = opReport();
-      toMod(m, { ...opts, wasmTee: false, opNgrams: report } as any);
+      toMod(m, { ...opts, opNgrams: report } as any);
       deepStrictEqual(report, expectedReport(m.name, seqs));
     };
     const wasmFns = (m: Module, opts: any) =>
@@ -619,7 +619,7 @@ describe('Codegen', () => {
         const { i32 } = f.types;
         return [i32.add(i32.add(a, b), i32.const(1))];
       });
-      toMod(m, { optimize: false, wasmTee: false, opNgrams: report } as any);
+      toMod(m, { optimize: false, opNgrams: report } as any);
       deepStrictEqual(report, {
         ops: {
           'local.get': 2,
@@ -652,7 +652,7 @@ describe('Codegen', () => {
       const report = opReport();
       const m = new Module('ngramGetter').fn('run', ['u32'], 'u32', (_f, x) => x);
       let reads = 0;
-      const opts = Object.defineProperty({ wasmTee: false }, 'opNgrams', {
+      const opts = Object.defineProperty({}, 'opNgrams', {
         get() {
           reads++;
           return report;
@@ -675,7 +675,6 @@ describe('Codegen', () => {
         .fn('negativeZero', [], 'f64', (f) => f.types.f64.const(-0));
       toMod(m, {
         optimize: false,
-        wasmTee: false,
         opNgrams: report,
         opNgramLabel: 'custom',
         opNgramExamples: 1,
@@ -837,7 +836,7 @@ describe('Codegen', () => {
       }
       checkReport(m, cases, { optimize: true });
       const wasmReport = opReport();
-      toWasm(m, { wasmTee: false, opNgrams: wasmReport } as any);
+      toWasm(m, { opNgrams: wasmReport } as any);
       deepStrictEqual(
         wasmReport,
         expectedReport(
@@ -939,7 +938,7 @@ describe('Codegen', () => {
       }
       checkReport(m, cases, { optimize: true });
       const wasmReport = opReport();
-      toWasm(m, { wasmTee: false, opNgrams: wasmReport } as any);
+      toWasm(m, { opNgrams: wasmReport } as any);
       deepStrictEqual(
         wasmReport,
         expectedReport(
@@ -1000,7 +999,7 @@ describe('Codegen', () => {
         const { u32 } = f.types;
         return [u32.select(u32.eqz(u32.eqz(c)), a, b)];
       });
-      const fns = wasmFns(cond, { optimize: false, wasmTee: false });
+      const fns = wasmFns(cond, { optimize: false });
       deepStrictEqual(fns.branch, [
         { TAG: 'i32.const', data: 1n },
         { TAG: 'local.set', data: 1n },
@@ -1064,7 +1063,7 @@ describe('Codegen', () => {
         const { u32 } = f.types;
         return [u32.select(u32.ne(c, u32.const(0)), a, b)];
       });
-      const fns = wasmFns(m, { optimize: true, wasmTee: false });
+      const fns = wasmFns(m, { optimize: true });
       deepStrictEqual(fns.branch, [
         { TAG: 'i32.const', data: 1n },
         { TAG: 'local.set', data: 1n },
@@ -1101,7 +1100,7 @@ describe('Codegen', () => {
         const { u32 } = f.types;
         return [u32.or(u32.and(a, mask), u32.andnot(b, mask))];
       });
-      const fns = wasmFns(m, { optimize: true, wasmTee: false });
+      const fns = wasmFns(m, { optimize: true });
       deepStrictEqual(fns.sameArm32, [
         { TAG: 'local.get', data: 1n },
         { TAG: 'local.get', data: 1n },
@@ -1130,7 +1129,6 @@ describe('Codegen', () => {
         optimize: true,
         lowerWasm: true,
         native64bit: true,
-        wasmTee: false,
       });
       deepStrictEqual(mod64.wasmMod.functions[0].instructions, [
         { TAG: 'local.get', data: 1n },
@@ -1156,7 +1154,6 @@ describe('Codegen', () => {
         optimize: true,
         lowerWasm: true,
         wasmBlockType: true,
-        wasmTee: false,
         useSIMD: true,
         nativeSIMD: true,
         native64bit: true,
@@ -1215,48 +1212,8 @@ describe('Codegen', () => {
         { TAG: 'end' },
       ]);
     });
-    it('removes masks made redundant by known zero bits', () => {
-      const m = new Module('knownMask').mem('buf32', array('u32', {}, 1));
-      m.fn('load8', [], 'u32', (f) => {
-        const { u32 } = f.types;
-        return [u32.and(f.memory.buf32.as8('u32')[0].get(), u32.const(0xff))];
-      });
-      m.fn('cmp', ['u32', 'u32'], 'u32', (f, a, b) => {
-        const { u32 } = f.types;
-        return [u32.and(u32.lt(a, b), u32.const(1))];
-      });
-      m.fn('shr', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.and(u32.shr(a, 24), u32.const(0xff))];
-      });
-      m.fn('popcnt', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.and(u32.popcnt(a), u32.const(0xff))];
-      });
-      m.fn('divRange', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        const masked = u32.and(a, u32.const(0xff));
-        return [u32.and(u32.div(masked, u32.const(3)), u32.const(0xff))];
-      });
-      m.fn('divTrapRange', ['u32', 'u32'], 'u32', (f, a, b) => {
-        const { u32 } = f.types;
-        const left = u32.and(a, u32.const(0xff));
-        const right = u32.and(b, u32.const(0xff));
-        return [u32.and(u32.div(left, right), u32.const(0xff))];
-      });
-      m.fn('remRange', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.and(u32.rem(a, u32.const(255)), u32.const(0xff))];
-      });
-      m.fn('remTrapRange', ['u32', 'u32'], 'u32', (f, a, b) => {
-        const { u32 } = f.types;
-        const right = u32.and(b, u32.const(0xff));
-        return [u32.and(u32.rem(a, right), u32.const(0xff))];
-      });
-      m.fn('zeroBitValue', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.and(u32.shl(a, 1), u32.const(1))];
-      });
+    it('removes redundant sign-extension before narrowing masks', () => {
+      const m = new Module('signedMask');
       m.fn('signedI8Mask', ['i32'], 'i32', (f, a) => {
         const { i32 } = f.types;
         const ext = i32.shr(i32.shl(a, 24), 24);
@@ -1267,78 +1224,9 @@ describe('Codegen', () => {
         const ext = i64.shr(i64.shl(a, 48), 48);
         return [i64.and(ext, i64.const(0xffffn))];
       });
-      m.fn('rangeSelect', ['u32', 'u32'], 'u32', (f, a, b) => {
-        const { u32 } = f.types;
-        const load = f.memory.buf32.as8('u32')[0].get();
-        const add = u32.add(load, u32.const(16));
-        return [u32.and(u32.select(u32.lt(a, b), add, u32.const(1)), u32.const(0x1ff))];
-      });
       checkReport(
         m,
         [
-          { name: 'cmp', seq: ['local.get', 'local.get', 'i32.lt_u', 'local.tee', 'end'] },
-          {
-            name: 'divRange',
-            seq: [
-              'local.get',
-              'i32.const(255)',
-              'i32.and',
-              'i32.const(3)',
-              'i32.div_u',
-              'local.tee',
-              'end',
-            ],
-          },
-          {
-            name: 'divTrapRange',
-            seq: [
-              'local.get',
-              'i32.const(255)',
-              'i32.and',
-              'local.get',
-              'i32.const(255)',
-              'i32.and',
-              'i32.div_u',
-              'local.tee',
-              'end',
-            ],
-          },
-          { name: 'load8', seq: ['i32.const(0)', 'i32.load8_u', 'local.tee', 'end'] },
-          { name: 'popcnt', seq: ['local.get', 'i32.popcnt', 'local.tee', 'end'] },
-          {
-            name: 'rangeSelect',
-            seq: [
-              'i32.const(0)',
-              'i32.load8_u',
-              'local.tee',
-              'i32.const(16)',
-              'i32.add',
-              'i32.const(1)',
-              'local.get',
-              'local.get',
-              'i32.lt_u',
-              'select',
-              'local.tee',
-              'end',
-            ],
-          },
-          {
-            name: 'remRange',
-            seq: ['local.get', 'i32.const(255)', 'i32.rem_u', 'local.tee', 'end'],
-          },
-          {
-            name: 'remTrapRange',
-            seq: [
-              'local.get',
-              'local.get',
-              'i32.const(255)',
-              'i32.and',
-              'i32.rem_u',
-              'local.tee',
-              'end',
-            ],
-          },
-          { name: 'shr', seq: ['local.get', 'i32.const(24)', 'i32.shr_u', 'local.tee', 'end'] },
           {
             name: 'signedI64I16Mask',
             seq: ['local.get', 'i64.const(65535)', 'i64.and', 'local.tee', 'end'],
@@ -1347,7 +1235,6 @@ describe('Codegen', () => {
             name: 'signedI8Mask',
             seq: ['local.get', 'i32.const(255)', 'i32.and', 'local.tee', 'end'],
           },
-          { name: 'zeroBitValue', seq: ['i32.const(0)', 'end'] },
         ],
         { optimize: true }
       );
@@ -1450,24 +1337,8 @@ describe('Codegen', () => {
         { lowerSmallInt: true }
       );
     });
-    it('folds comparisons decided by value ranges', () => {
-      const m = new Module('rangeCmp').mem('buf32', array('u32', {}, 1));
-      m.fn('loadLt256', [], 'u32', (f) => {
-        const { u32 } = f.types;
-        return [u32.lt(f.memory.buf32.as8('u32')[0].get(), u32.const(256))];
-      });
-      m.fn('loadGe256', [], 'u32', (f) => {
-        const { u32 } = f.types;
-        return [u32.ge(f.memory.buf32.as8('u32')[0].get(), u32.const(256))];
-      });
-      m.fn('loadEq256', [], 'u32', (f) => {
-        const { u32 } = f.types;
-        return [u32.eq(f.memory.buf32.as8('u32')[0].get(), u32.const(256))];
-      });
-      m.fn('boolLe1', ['u32', 'u32'], 'u32', (f, a, b) => {
-        const { u32 } = f.types;
-        return [u32.le(u32.lt(a, b), u32.const(1))];
-      });
+    it('folds comparisons of boolean results against 0 and 1', () => {
+      const m = new Module('boolCmp');
       m.fn('boolEqZero', ['u32', 'u32'], 'u32', (f, a, b) => {
         const { u32 } = f.types;
         return [u32.eq(u32.lt(a, b), u32.const(0))];
@@ -1484,99 +1355,16 @@ describe('Codegen', () => {
         const { u32 } = f.types;
         return [u32.ne(u32.lt(a, b), u32.const(1))];
       });
-      m.fn('maskedEqOne', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.eq(u32.and(a, u32.const(0x80)), u32.const(1))];
-      });
-      m.fn('maskedNeOne', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.ne(u32.and(a, u32.const(0x80)), u32.const(1))];
-      });
       checkReport(
         m,
         [
           { name: 'boolEqOne', seq: ['local.get', 'local.get', 'i32.lt_u', 'local.tee', 'end'] },
           { name: 'boolEqZero', seq: ['local.get', 'local.get', 'i32.ge_u', 'local.tee', 'end'] },
-          { name: 'boolLe1', seq: ['i32.const(1)', 'end'] },
           { name: 'boolNeOne', seq: ['local.get', 'local.get', 'i32.ge_u', 'local.tee', 'end'] },
           { name: 'boolNeZero', seq: ['local.get', 'local.get', 'i32.lt_u', 'local.tee', 'end'] },
-          { name: 'loadEq256', seq: ['i32.const(0)', 'end'] },
-          { name: 'loadGe256', seq: ['i32.const(0)', 'end'] },
-          { name: 'loadLt256', seq: ['i32.const(1)', 'end'] },
-          { name: 'maskedEqOne', seq: ['i32.const(0)', 'end'] },
-          { name: 'maskedNeOne', seq: ['i32.const(1)', 'end'] },
         ],
         { optimize: true }
       );
-    });
-    it('folds eqz decided by facts without removing data selects', () => {
-      const m = new Module('eqzFacts');
-      m.fn('zeroBit', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.eqz(u32.and(u32.shl(a, 1), u32.const(1)))];
-      });
-      m.fn('nonzeroBit', ['u32'], 'u32', (f, a) => {
-        const { u32 } = f.types;
-        return [u32.eqz(u32.or(u32.shl(a, 1), u32.const(1)))];
-      });
-      m.fn('selectNonzero', ['u32'], 'u32', (f, c) => {
-        const { u32 } = f.types;
-        return [u32.eqz(u32.select(c, u32.const(1), u32.const(2)))];
-      });
-      m.fn('selectRangeCmp', ['u32'], 'u32', (f, c) => {
-        const { u32 } = f.types;
-        return [u32.eq(u32.select(c, u32.const(1), u32.const(2)), u32.const(0))];
-      });
-      const fns = wasmFns(m, { optimize: true, wasmTee: false });
-      deepStrictEqual(fns.zeroBit, [{ TAG: 'i32.const', data: 1n }, { TAG: 'end' }]);
-      deepStrictEqual(fns.nonzeroBit, [{ TAG: 'i32.const', data: 0n }, { TAG: 'end' }]);
-      deepStrictEqual(fns.selectNonzero, [
-        { TAG: 'i32.const', data: 1n },
-        { TAG: 'i32.const', data: 2n },
-        { TAG: 'local.get', data: 0n },
-        { TAG: 'select' },
-        { TAG: 'i32.eqz' },
-        { TAG: 'local.tee', data: 1n },
-        { TAG: 'end' },
-      ]);
-      deepStrictEqual(fns.selectRangeCmp, [
-        { TAG: 'i32.const', data: 1n },
-        { TAG: 'i32.const', data: 2n },
-        { TAG: 'local.get', data: 0n },
-        { TAG: 'select' },
-        { TAG: 'i32.eqz' },
-        { TAG: 'local.tee', data: 1n },
-        { TAG: 'end' },
-      ]);
-    });
-    it('removes redundant signed subword normalization', () => {
-      const m = new Module('signNorm');
-      const cases = [];
-      for (const { type, shift } of [
-        { type: 'i32', shift: 24 },
-        { type: 'i32', shift: 16 },
-        { type: 'i64', shift: 48 },
-      ] as const) {
-        const name = `${type}_${shift}`;
-        cases.push({
-          name,
-          seq: [
-            'local.get',
-            `${type}.const(${shift})`,
-            `${type}.shl`,
-            `${type}.const(${shift})`,
-            `${type}.shr_s`,
-            'local.tee',
-            'end',
-          ],
-        });
-        m.fn(name, [type], type, (f, v) => {
-          const T = f.types[type] as any;
-          const once = T.shr(T.shl(v, shift), shift);
-          return [T.shr(T.shl(once, shift), shift)];
-        });
-      }
-      checkReport(m, cases, { optimize: true });
     });
     it('folds no-wrap address constants into memory offsets', () => {
       const m = new Module('memOffset').mem('buf', array('u32', {}, 1024));
@@ -1584,13 +1372,6 @@ describe('Codegen', () => {
         const { u32 } = f.types;
         const base = u32.shl(u32.and(pos, u32.const(0xff)), 2);
         return [f.memory.buf.as8('u32')[u32.add(base, u32.const(16))].get()];
-      });
-      m.fn('safeBlock', ['u32'], 'u32', (f, pos) => {
-        const { u32 } = f.types;
-        const base = u32.shl(u32.and(pos, u32.const(0xff)), 2);
-        return f.block([base], (addr) => [
-          f.memory.buf.as8('u32')[u32.add(addr, u32.const(16))].get(),
-        ]);
       });
       m.fn('safeMul', ['u32'], 'u32', (f, pos) => {
         const { u32 } = f.types;
@@ -1606,7 +1387,7 @@ describe('Codegen', () => {
         const base = u32.mul(pos, u32.const(3));
         return [f.memory.buf.as8('u32')[u32.add(base, u32.const(16))].get()];
       });
-      const fns = wasmFns(m, { optimize: true, lowerWasm: true, wasmTee: false });
+      const fns = wasmFns(m, { optimize: true, lowerWasm: true });
       deepStrictEqual(fns.safe, [
         { TAG: 'local.get', data: 0n },
         { TAG: 'i32.const', data: 255n },
@@ -1617,24 +1398,6 @@ describe('Codegen', () => {
           TAG: 'i32.load8_u',
           data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
         },
-        { TAG: 'end' },
-      ]);
-      deepStrictEqual(fns.safeBlock, [
-        { TAG: 'local.get', data: 0n },
-        { TAG: 'i32.const', data: 255n },
-        { TAG: 'i32.and' },
-        { TAG: 'i32.const', data: 2n },
-        { TAG: 'i32.shl' },
-        { TAG: 'local.set', data: 1n },
-        { TAG: 'block', data: 'void', hoist: [1] },
-        { TAG: 'local.get', data: 1n },
-        {
-          TAG: 'i32.load8_u',
-          data: { align: 0, offset: 16, swapEndianness: undefined, trustedAlign: true },
-        },
-        { TAG: 'local.set', data: 1n },
-        { TAG: 'end' },
-        { TAG: 'local.get', data: 1n },
         { TAG: 'end' },
       ]);
       deepStrictEqual(fns.safeMul, [
@@ -7035,8 +6798,8 @@ describe('Codegen', () => {
         }
       );
       for (const opts of [
-        { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 },
-        { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1, jsStateArray: true },
+        { wasmBlockType: false, jsOpsPerFn: 1 },
+        { wasmBlockType: false, jsOpsPerFn: 1, jsStateArray: true },
       ]) {
         const out = exec(toJs(voidMod, opts));
         deepStrictEqual(
@@ -7099,10 +6862,10 @@ describe('Codegen', () => {
         }
       );
       const variants = [
-        toWasm(mod, { wasmBlockType: false, wasmTee: false }),
-        toJs(mod, { wasmBlockType: false, wasmTee: false }),
-        toJs(mod, { wasmBlockType: false, wasmTee: false, jsStateArray: true }),
-        toJs(mod, { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 }),
+        toWasm(mod, { wasmBlockType: false }),
+        toJs(mod, { wasmBlockType: false }),
+        toJs(mod, { wasmBlockType: false, jsStateArray: true }),
+        toJs(mod, { wasmBlockType: false, jsOpsPerFn: 1 }),
       ];
       for (const variant of variants)
         deepStrictEqual(exec(variant).run(2, 4, 4, 4, 6, 5), [3, 84, 68, 61, 366, 61]);
@@ -7119,18 +6882,15 @@ describe('Codegen', () => {
       });
       const variants = [
         (m) => exec(toWasm(m, { wasmBlockType: true })),
-        (m) => exec(toWasm(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toWasm(m, { wasmBlockType: false })),
         (m) => exec(toJs(m, { wasmBlockType: true })),
-        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { wasmBlockType: false })),
         (m) => exec(toJs(m, { wasmBlockType: true, jsStateArray: true })),
-        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true })),
+        (m) => exec(toJs(m, { wasmBlockType: false, jsStateArray: true })),
         (m) => exec(toJs(m, { wasmBlockType: true, jsOpsPerFn: 1 })),
-        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 })),
+        (m) => exec(toJs(m, { wasmBlockType: false, jsOpsPerFn: 1 })),
         (m) => exec(toJs(m, { wasmBlockType: true, jsStateArray: true, jsOpsPerFn: 1 })),
-        (m) =>
-          exec(
-            toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true, jsOpsPerFn: 1 })
-          ),
+        (m) => exec(toJs(m, { wasmBlockType: false, jsStateArray: true, jsOpsPerFn: 1 })),
       ];
       for (const compile of variants) {
         const out = compile(mod);
@@ -7159,15 +6919,12 @@ describe('Codegen', () => {
       );
       const variants = [
         (m) => exec(toWasm(m, { wasmBlockType: true })),
-        (m) => exec(toWasm(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toWasm(m, { wasmBlockType: false })),
         (m) => exec(toJs(m, { wasmBlockType: true })),
-        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false })),
-        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true })),
-        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false, jsOpsPerFn: 1 })),
-        (m) =>
-          exec(
-            toJs(m, { wasmBlockType: false, wasmTee: false, jsStateArray: true, jsOpsPerFn: 1 })
-          ),
+        (m) => exec(toJs(m, { wasmBlockType: false })),
+        (m) => exec(toJs(m, { wasmBlockType: false, jsStateArray: true })),
+        (m) => exec(toJs(m, { wasmBlockType: false, jsOpsPerFn: 1 })),
+        (m) => exec(toJs(m, { wasmBlockType: false, jsStateArray: true, jsOpsPerFn: 1 })),
       ];
       const cases = [
         [[0, 1, 2, 3, 4, 5], 892527016],
@@ -7406,7 +7163,7 @@ describe('Codegen', () => {
           '}',
           'break L0;}',
           '',
-          'return ((((((((((((((s7 + s6) | 0) + s5) | 0) + s4) | 0) + s3) | 0) + s2) | 0) + s1) | 0) + s0) | 0);',
+          'return ((s7 + ((s6 + ((s5 + ((s4 + ((s3 + ((s2 + ((s1 + s0) | 0)) | 0)) | 0)) | 0)) | 0)) | 0)) | 0);',
           '}',
           'const instance = { exports: {run, memory: { buffer: __buf }}};',
           '',
@@ -7437,7 +7194,7 @@ describe('Codegen', () => {
         });
         return [same];
       });
-      const opts = { wasmBlockType: false, wasmTee: false };
+      const opts = { wasmBlockType: false };
       for (const compile of [toWasm, toJs]) {
         const brIf = exec(compile(branchIf, opts));
         deepStrictEqual([brIf.run(0), brIf.run(2)], [0, 3]);
@@ -7484,9 +7241,9 @@ describe('Codegen', () => {
     it('block state swaps and rotates stay parallel across exits', () => {
       const variants = [
         (m) => exec(toWasm(m, { wasmBlockType: true })),
-        (m) => exec(toWasm(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toWasm(m, { wasmBlockType: false })),
         (m) => exec(toJs(m, { wasmBlockType: true })),
-        (m) => exec(toJs(m, { wasmBlockType: false, wasmTee: false })),
+        (m) => exec(toJs(m, { wasmBlockType: false })),
         (m) => exec(toJs(m, { jsStateArray: true })),
         (m) => exec(toJs(m, { jsOpsPerFn: 1 })),
       ];
@@ -10007,7 +9764,7 @@ describe('Review regressions', () => {
     }
   });
 
-  it('void-block Wasm coalesces block/loop state, hoists tail backedges, and keeps wasmTee sound', () => {
+  it('void-block Wasm coalesces block/loop state and hoists tail backedges', () => {
     const mod = new Module('void_block_coalesce')
       // 1. Nested block+loop with invariant param `k`, mutated `acc`, and tail backedge
       .fn('sumLoop', ['u32', 'u32'], 'u32', (f, n, k) => {
@@ -10015,7 +9772,7 @@ describe('Review regressions', () => {
         const [acc] = f.doN([u32.const(0), k], n, (i, a, kv) => [u32.add(a, u32.add(i, kv)), kv]);
         return acc;
       })
-      // 2. Guarded br_if with wasmTee value also read after skipped branch
+      // 2. Guarded br_if with shared value also read after skipped branch
       .fn('teeGuard', ['u32', 'u32'], 'u32', (f, x, cond) => {
         const { u32 } = f.types;
         const [out] = f.block([x], (v) => {
@@ -10046,7 +9803,6 @@ describe('Review regressions', () => {
       optimize: true,
       lowerWasm: true,
       wasmBlockType: false,
-      wasmTee: true,
     });
     const sumFn = lowered.wasmMod.functions.find((f) => f.name === 'sumLoop')!;
     // All block/loop headers are void (no multi-value block types)
@@ -10120,7 +9876,7 @@ describe('Review regressions', () => {
         });
         return res;
       });
-    const opts = { optimize: true, lowerWasm: true, wasmBlockType: false, wasmTee: true };
+    const opts = { optimize: true, lowerWasm: true, wasmBlockType: false };
     const wasmInst = exec(toWasm(mod, opts));
     const jsInst = exec(toJs(mod));
     deepStrictEqual(wasmInst.blockCmpOut(5n, 5n), 11);

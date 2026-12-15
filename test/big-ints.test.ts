@@ -526,7 +526,7 @@ describe('BigInt', () => {
       deepStrictEqual(mod.loadI64Byte(), 1);
     });
 
-    testBothOpts(mDiv, { ...BIG_OPTS, optimize: false, cseOps: false, motionOps: false }, (mod) => {
+    testBothOpts(mDiv, { ...BIG_OPTS, optimize: false }, (mod) => {
       mod.segments.in128u.set(P.array(2, P.U128LE).encode([ua, ub]));
       mod.u128Div();
       deepStrictEqual(P.array(2, P.U128LE).decode(mod.segments.out128u), [ua / ub, ua % ub]);
