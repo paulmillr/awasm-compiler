@@ -30,8 +30,6 @@ import {
 export type MemoryOpts = {
   /** Store scalar values with byte order swapped relative to the default target order. */
   swapEndianness?: boolean;
-  /** Disable SIMD-friendly stream interleaving for this region. */
-  noInterleave?: boolean;
   /** Required byte alignment for the region start. */
   align?: number;
   /** Required byte alignment for the padded region end. */

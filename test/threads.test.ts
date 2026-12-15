@@ -9,7 +9,7 @@ import * as utils from '../src/utils.ts';
 import { bench } from '@paulmillr/jsbt/benchmark.js';
 import * as P from 'micro-packed';
 import { exec } from '../src/js.ts';
-import { WorkerPool, modJs as wpModJS, modWasm as wpModWasm } from './workers.ts';
+import { WorkerPool, modWasm as wpModWasm } from './workers.ts';
 
 const runtimeTypes = genRuntimeTypes();
 
@@ -179,7 +179,6 @@ describe('threads', () => {
       }
     };
     let STATE;
-    const WPJS = new WorkerPool(wpModJS);
     const WP = new WorkerPool(wpModWasm);
     const instances = {
       wasm: toWasm(mod, { useSIMD: false, useThreads: false }),
@@ -188,15 +187,9 @@ describe('threads', () => {
       wasmT2: toWasm(mod, { useSIMD: false, useThreads: true, threadWorkStealing: true }),
       wasmST: toWasm(mod, { useSIMD: true, useThreads: true }),
       wasmST_WP: toWasm(mod, { useSIMD: true, useThreads: true }),
-      wasmST_WPJS: toWasm(mod, { useSIMD: true, useThreads: true }),
 
       js: toJs(mod, { useSIMD: false, useThreads: false }),
       jsS: toJs(mod, { useSIMD: true, useThreads: false }),
-      jsT: toJs(mod, { useSIMD: false, useThreads: true }),
-      jsT2: toJs(mod, { useSIMD: false, useThreads: true, threadWorkStealing: true }),
-      jsST: toJs(mod, { useSIMD: true, useThreads: true }),
-      jsST_WP: toJs(mod, { useSIMD: true, useThreads: true }),
-      jsST_WPJS: toJs(mod, { useSIMD: true, useThreads: true }),
     };
     const checkOnline = (i) => {
       if (i._worker_online) {
@@ -207,7 +200,6 @@ describe('threads', () => {
       const mod = instances[k];
       let pool = undefined;
       if (k.endsWith('WP')) pool = WP;
-      if (k.endsWith('WPJS')) pool = WPJS;
       const inst = js.exec(mod, undefined, pool);
       if (pool) await pool.waitOnline();
 
@@ -225,7 +217,6 @@ describe('threads', () => {
       //deepStrictEqual(inst.segments.state, STATE, `${k} state`);
     }
     WP.stop();
-    WPJS.stop();
   });
 });
 

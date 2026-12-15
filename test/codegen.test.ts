@@ -17,9 +17,9 @@ import {
   TypeCoders,
 } from '../src/types.ts';
 import * as utils from '../src/utils.ts';
-import { concatBytes } from '../src/utils.ts';
 import * as wasm from '../src/wasm.ts';
 import { getRuntimeTypeMod, testBoth, testBothOpts } from './utils.ts';
+const { concatBytes } = P.utils;
 export const runtimeTypes = genRuntimeTypes();
 
 const CODERS = {
@@ -148,47 +148,44 @@ describe('Codegen', () => {
     });
   });
   it('JS byte fills retain clamping and imported memory behavior', () => {
-    for (const size of [0, 1, 3, 4, 257])
-      for (const shared of [false, true]) {
-        const mod = {
-          name: 'fills',
-          memory: { size, import: true, shared, export: true },
-          functions: [
-            {
-              name: 'fill',
-              export: true,
-              inputs: ['i32', 'i32', 'i32'],
-              outputs: [],
-              locals: [],
-              instructions: [
-                { TAG: 'local.get', data: 0n },
-                { TAG: 'local.get', data: 1n },
-                { TAG: 'local.get', data: 2n },
-                { TAG: 'memory.fill', data: 0 },
-                { TAG: 'end' },
-              ],
-            },
-          ],
-        };
-        const buffer = shared ? new SharedArrayBuffer(size) : new ArrayBuffer(size);
-        const out = exec(wrapModule(mod as any, createJS(mod as any), {}), {
-          env: { _memory: { buffer } },
-        });
-        const expected = new Uint8Array(size);
-        for (const start of [0, 1, 4, 63, 64, 127, 128, 255, 256, -1, 0x80000000])
-          for (const len of [0, 1, 4, 32, 64, 128, 129, 257, -1])
-            for (const value of [0, 511, -1]) {
-              out.memory.fill(165);
-              expected.fill(165);
-              expected.fill(value, start >>> 0, (start >>> 0) + (len >>> 0));
-              out.fill(start, value, len);
-              deepStrictEqual(out.memory, expected);
-            }
-        if (!shared) {
-          structuredClone(buffer, { transfer: [buffer] });
-          throws(() => out.fill(0, 0, 0), TypeError);
-        }
-      }
+    for (const size of [0, 1, 3, 4, 257]) {
+      const mod = {
+        name: 'fills',
+        memory: { size, import: true, export: true },
+        functions: [
+          {
+            name: 'fill',
+            export: true,
+            inputs: ['i32', 'i32', 'i32'],
+            outputs: [],
+            locals: [],
+            instructions: [
+              { TAG: 'local.get', data: 0n },
+              { TAG: 'local.get', data: 1n },
+              { TAG: 'local.get', data: 2n },
+              { TAG: 'memory.fill', data: 0 },
+              { TAG: 'end' },
+            ],
+          },
+        ],
+      };
+      const buffer = new ArrayBuffer(size);
+      const out = exec(wrapModule(mod as any, createJS(mod as any), {}), {
+        env: { _memory: { buffer } },
+      });
+      const expected = new Uint8Array(size);
+      for (const start of [0, 1, 4, 63, 64, 127, 128, 255, 256, -1, 0x80000000])
+        for (const len of [0, 1, 4, 32, 64, 128, 129, 257, -1])
+          for (const value of [0, 511, -1]) {
+            out.memory.fill(165);
+            expected.fill(165);
+            expected.fill(value, start >>> 0, (start >>> 0) + (len >>> 0));
+            out.fill(start, value, len);
+            deepStrictEqual(out.memory, expected);
+          }
+      structuredClone(buffer, { transfer: [buffer] });
+      throws(() => out.fill(0, 0, 0), TypeError);
+    }
   });
   it('byte fills preserve exact ranges in JS and Wasm', () => {
     const mod = new Module('fills')
@@ -268,7 +265,7 @@ describe('Codegen', () => {
           [pos].set(T.add(T.fromN('u32', seed), T.fromN('u32', pos), T.laneOffsets()));
         f.memory.owners.lanes(lanes)[pos].set(T.fromN('u32', owner));
       });
-    for (const compile of [toJs, toWasm])
+    for (const compile of [toWasm])
       for (const useSIMD of [false, true])
         for (const threadLimit of [undefined, 1, 2]) {
           let active = 0;
@@ -582,135 +579,28 @@ describe('Codegen', () => {
       });
     });
     type ReportSeq = { name: string; seq: string[] };
-    const opReport = () => ({ ops: {}, ngrams: {}, functions: [] });
-    const expectedReport = (mod: string, seqs: ReportSeq[]) => {
-      const expected: {
-        ops: Record<string, number>;
-        ngrams: Record<string, number>;
-        functions: { module: string; label: string; name: string; ops: number }[];
-      } = { ops: {}, ngrams: {}, functions: [] };
-      const bump = (obj: Record<string, number>, key: string) => {
-        if (!obj[key]) obj[key] = 0;
-        obj[key]++;
-      };
-      for (const { name, seq } of [...seqs].sort((a, b) => a.name.localeCompare(b.name))) {
-        expected.functions.push({ module: mod, label: mod, name, ops: seq.length });
-        for (const tag of seq) bump(expected.ops, tag);
-        for (let n = 2; n <= 4; n++) {
-          for (let i = 0; i <= seq.length - n; i++)
-            bump(expected.ngrams, seq.slice(i, i + n).join(' '));
-        }
-      }
-      return expected;
+    const dataLabel = (data: any): string => {
+      if (typeof data === 'number') return Object.is(data, -0) ? '-0' : `${data}`;
+      if (data instanceof Uint8Array) return `[${Array.from(data).join(',')}]`;
+      if (Array.isArray(data)) return `[${data.map(dataLabel).join(',')}]`;
+      return `${data}`;
     };
+    const opLabel = (op: any) =>
+      op.TAG.endsWith('.const') ? `${op.TAG}(${dataLabel(op.data)})` : op.TAG;
+    const fnSeqs = (m: Module, opts: any = {}) =>
+      toMod(m, opts)
+        .wasmMod.functions.filter((fn: any) => Array.isArray(fn.instructions))
+        .map((fn: any) => ({ name: fn.name, seq: fn.instructions.map(opLabel) }));
     const checkReport = (m: Module, seqs: ReportSeq[], opts = {}) => {
-      const report = opReport();
-      toMod(m, { ...opts, opNgrams: report } as any);
-      deepStrictEqual(report, expectedReport(m.name, seqs));
+      deepStrictEqual(
+        fnSeqs(m, opts),
+        [...seqs].sort((a, b) => a.name.localeCompare(b.name))
+      );
     };
     const wasmFns = (m: Module, opts: any) =>
       Object.fromEntries(
         toMod(m, opts).wasmMod.functions.map((fn: any) => [fn.name, fn.instructions])
       );
-    it('collects emitted op ngrams', () => {
-      const report = { ops: {}, ngrams: {}, functions: [] };
-      const m = new Module('ngrams');
-      m.fn('sum', ['i32', 'i32'], 'i32', (f, a, b) => {
-        const { i32 } = f.types;
-        return [i32.add(i32.add(a, b), i32.const(1))];
-      });
-      toMod(m, { optimize: false, opNgrams: report } as any);
-      deepStrictEqual(report, {
-        ops: {
-          'local.get': 2,
-          'i32.add': 2,
-          'i32.const(1)': 1,
-          'local.tee': 1,
-          end: 1,
-        },
-        ngrams: {
-          'local.get local.get': 1,
-          'local.get i32.add': 1,
-          'i32.add i32.const(1)': 1,
-          'i32.const(1) i32.add': 1,
-          'i32.add local.tee': 1,
-          'local.tee end': 1,
-          'local.get local.get i32.add': 1,
-          'local.get i32.add i32.const(1)': 1,
-          'i32.add i32.const(1) i32.add': 1,
-          'i32.const(1) i32.add local.tee': 1,
-          'i32.add local.tee end': 1,
-          'local.get local.get i32.add i32.const(1)': 1,
-          'local.get i32.add i32.const(1) i32.add': 1,
-          'i32.add i32.const(1) i32.add local.tee': 1,
-          'i32.const(1) i32.add local.tee end': 1,
-        },
-        functions: [{ module: 'ngrams', label: 'ngrams', name: 'sum', ops: 7 }],
-      });
-    });
-    it('reads the public opNgrams option once', () => {
-      const report = opReport();
-      const m = new Module('ngramGetter').fn('run', ['u32'], 'u32', (_f, x) => x);
-      let reads = 0;
-      const opts = Object.defineProperty({}, 'opNgrams', {
-        get() {
-          reads++;
-          return report;
-        },
-      });
-      toMod(m, opts as any);
-      deepStrictEqual(
-        { reads, report },
-        {
-          reads: 1,
-          report: expectedReport('ngramGetter', [{ name: 'run', seq: ['local.get', 'end'] }]),
-        }
-      );
-    });
-    it('collects exact public ngram examples', () => {
-      const report = { ...opReport(), examples: {} };
-      const m = new Module('ngramExamples')
-        .fn('alpha', [], 'i32', (f) => f.types.i32.const(7))
-        .fn('beta', [], 'i32', (f) => f.types.i32.const(7))
-        .fn('negativeZero', [], 'f64', (f) => f.types.f64.const(-0));
-      toMod(m, {
-        optimize: false,
-        opNgrams: report,
-        opNgramLabel: 'custom',
-        opNgramExamples: 1,
-      } as any);
-      deepStrictEqual(report, {
-        ops: { 'i32.const(7)': 2, end: 3, 'f64.const(-0)': 1 },
-        ngrams: { 'i32.const(7) end': 2, 'f64.const(-0) end': 1 },
-        functions: [
-          { module: 'ngramExamples', label: 'custom', name: 'alpha', ops: 2 },
-          { module: 'ngramExamples', label: 'custom', name: 'beta', ops: 2 },
-          { module: 'ngramExamples', label: 'custom', name: 'negativeZero', ops: 2 },
-        ],
-        examples: {
-          'i32.const(7) end': [
-            {
-              id: 'custom:alpha@0',
-              module: 'ngramExamples',
-              label: 'custom',
-              name: 'alpha',
-              at: 0,
-              context: ['i32.const(7)', 'end'],
-            },
-          ],
-          'f64.const(-0) end': [
-            {
-              id: 'custom:negativeZero@0',
-              module: 'ngramExamples',
-              label: 'custom',
-              name: 'negativeZero',
-              at: 0,
-              context: ['f64.const(-0)', 'end'],
-            },
-          ],
-        },
-      });
-    });
     it('optimizes zero shifts and rotates', () => {
       const m = new Module('shiftZero');
       const cases = [];
@@ -835,20 +725,16 @@ describe('Codegen', () => {
         });
       }
       checkReport(m, cases, { optimize: true });
-      const wasmReport = opReport();
-      toWasm(m, { opNgrams: wasmReport } as any);
-      deepStrictEqual(
-        wasmReport,
-        expectedReport(
-          'xorNot',
-          cases.map(({ name }) => {
-            const wasmType = name.endsWith('64') ? 'i64' : 'i32';
-            return {
-              name,
-              seq: ['local.get', `${wasmType}.const(-1)`, `${wasmType}.xor`, 'end'],
-            };
-          })
-        )
+      checkReport(
+        m,
+        cases.map(({ name }) => {
+          const wasmType = name.endsWith('64') ? 'i64' : 'i32';
+          return {
+            name,
+            seq: ['local.get', `${wasmType}.const(-1)`, `${wasmType}.xor`, 'end'],
+          };
+        }),
+        { optimize: true, lowerWasm: true, wasmBlockType: false }
       );
     });
     it('folds scalar div/rem by one and unsigned powers of two', () => {
@@ -937,27 +823,23 @@ describe('Codegen', () => {
         });
       }
       checkReport(m, cases, { optimize: true });
-      const wasmReport = opReport();
-      toWasm(m, { opNgrams: wasmReport } as any);
-      deepStrictEqual(
-        wasmReport,
-        expectedReport(
-          'andNot',
-          cases.map(({ name }) => {
-            const wasmType = name.endsWith('64') ? 'i64' : 'i32';
-            return {
-              name,
-              seq: [
-                'local.get',
-                'local.get',
-                `${wasmType}.const(-1)`,
-                `${wasmType}.xor`,
-                `${wasmType}.and`,
-                'end',
-              ],
-            };
-          })
-        )
+      checkReport(
+        m,
+        cases.map(({ name }) => {
+          const wasmType = name.endsWith('64') ? 'i64' : 'i32';
+          return {
+            name,
+            seq: [
+              'local.get',
+              'local.get',
+              `${wasmType}.const(-1)`,
+              `${wasmType}.xor`,
+              `${wasmType}.and`,
+              'end',
+            ],
+          };
+        }),
+        { optimize: true, lowerWasm: true, wasmBlockType: false }
       );
     });
     it('removes redundant double eqz for booleans and condition slots', () => {
@@ -1439,12 +1321,16 @@ describe('Codegen', () => {
       const mod = new Module('callTail')
         .importFn('inc', ['u32'], 'u32', undefined, 'custom')
         .fn('run', ['u32'], 'u32', (f, x) => f.functions.inc.call(x));
-      const wasmReport = opReport();
-      const jsReport = opReport();
-      toWasm(mod, { opNgrams: wasmReport } as any);
-      toJs(mod, { opNgrams: jsReport } as any);
-      deepStrictEqual(wasmReport.ops, { 'local.get': 1, call: 1, end: 1 });
-      deepStrictEqual(jsReport.ops, { 'local.get': 1, call: 1, 'local.tee': 1, end: 1 });
+      checkReport(mod, [{ name: 'run', seq: ['local.get', 'call', 'end'] }], {
+        optimize: true,
+        lowerWasm: true,
+        wasmBlockType: false,
+      });
+      checkReport(mod, [{ name: 'run', seq: ['local.get', 'call', 'local.tee', 'end'] }], {
+        optimize: true,
+        lowerU64: true,
+        lowerSIMD: true,
+      });
       deepStrictEqual(exec(toJs(mod), { custom: { inc: (x: number) => x + 1 } }).run(41), 42);
     });
   });
@@ -3611,7 +3497,7 @@ describe('Codegen', () => {
             called = true;
           });
         toWasm(mod, { useSIMD: false });
-        toJs(mod);
+        throws(() => toJs(mod), /atomics are not supported in JS backend/);
         deepStrictEqual(called, true);
       });
       it('nested', () => {
@@ -6310,8 +6196,9 @@ describe('Codegen', () => {
           ];
           for (const { a, b, res } of vectors) {
             if (type === 'u64') {
-              const a1 = utils.splitU64(a);
-              const b1 = utils.splitU64(b);
+              const split = (n: number) => ({ l: n | 0, h: Math.floor(n / 0x100000000) | 0 });
+              const a1 = split(a);
+              const b1 = split(b);
               mod.process(a1.l, a1.h, b1.l, b1.h);
             } else {
               mod.process(a, b);
@@ -8343,53 +8230,39 @@ describe('Review regressions', () => {
     throws(() => toMod(mod, { useThreads: true }), /unaligned atomic/);
   });
 
-  it('JS atomics reject unaligned effective addresses', () => {
-    const run = (instructions: any[], outputs: string[] = ['i32']) => {
-      const mod = {
-        memory: { size: 1024, maximum: 1024, shared: true, export: true },
-        functions: [{ name: 'run', export: true, inputs: [], outputs, locals: [], instructions }],
-      };
-      return exec(wrapModule(mod as any, createJS(mod as any), {})).run;
+  it('JS backend rejects atomics and threaded memory', () => {
+    const modShared = {
+      memory: { size: 1024, maximum: 1024, shared: true, export: true },
+      functions: [
+        {
+          name: 'run',
+          export: true,
+          inputs: [],
+          outputs: ['i32'],
+          locals: [],
+          instructions: [{ TAG: 'i32.const', data: 0n }, { TAG: 'end' }],
+        },
+      ],
     };
-    throws(
-      () =>
-        run([
-          { TAG: 'i32.const', data: 1n },
-          { TAG: 'i32.atomic.load', data: { align: 2, offset: 0 } },
-          { TAG: 'end' },
-        ])(),
-      /unaligned atomic access/
-    );
-    throws(
-      () =>
-        run([
-          { TAG: 'i32.const', data: 1n },
-          { TAG: 'i32.atomic.load16_u', data: { align: 1, offset: 0 } },
-          { TAG: 'end' },
-        ])(),
-      /unaligned atomic access/
-    );
-    throws(
-      () =>
-        run(
-          [
-            { TAG: 'i32.const', data: 1n },
-            { TAG: 'i32.const', data: 7n },
-            { TAG: 'i32.atomic.store', data: { align: 2, offset: 0 } },
+    throws(() => createJS(modShared as any, {}), /shared\/threaded memory is not supported/);
+    const modAtomic = {
+      memory: { size: 1024, export: true },
+      functions: [
+        {
+          name: 'run',
+          export: true,
+          inputs: [],
+          outputs: ['i32'],
+          locals: [],
+          instructions: [
+            { TAG: 'i32.const', data: 0n },
+            { TAG: 'i32.atomic.load', data: { align: 2, offset: 0 } },
             { TAG: 'end' },
           ],
-          []
-        )(),
-      /unaligned atomic access/
-    );
-    deepStrictEqual(
-      run([
-        { TAG: 'i32.const', data: 1n },
-        { TAG: 'i32.atomic.load8_u', data: { align: 0, offset: 0 } },
-        { TAG: 'end' },
-      ])(),
-      0
-    );
+        },
+      ],
+    };
+    throws(() => createJS(modAtomic as any, {}), /atomics are not supported in JS backend/);
   });
 
   it('JS integer memory fast paths handle unaligned effective addresses', () => {
@@ -8975,7 +8848,7 @@ describe('Review regressions', () => {
         f.memory.state.value.atomics.store(u32.const(7));
         return f.memory.state.value.atomics.load();
       });
-    const expected = exec(toJs(mod, { useThreads: true } as any)).run();
+    const expected = exec(toWasm(mod, { useThreads: true } as any)).run();
     const typeMod = exec(toJs(genRuntimeTypeMod(), TYPE_MOD_OPTS));
     deepStrictEqual(toRuntime(() => typeMod, mod, { useThreads: true } as any)().run(), expected);
   });
@@ -9912,10 +9785,9 @@ describe('Review regressions', () => {
         f.memory.b.set(u32.add(bv, x));
         return u32.add(f.memory.a.get(), f.memory.b.get());
       });
-    testBothOpts(fenceMod, { shared: true, useThreads: true }, (inst) => {
-      deepStrictEqual(inst.fenced(7), 14);
-      deepStrictEqual(inst.fenced(3), 13);
-    });
+    const fenceInst = exec(toWasm(fenceMod, { shared: true, useThreads: true }));
+    deepStrictEqual(fenceInst.fenced(7), 14);
+    deepStrictEqual(fenceInst.fenced(3), 13);
 
     const batch8 = new Module('batch_lanes_8')
       .batchMem('buf', array('u32', {}, 2))
@@ -10230,10 +10102,7 @@ describe('Review regressions', () => {
         _worker_notifyBridge: () => 0,
       },
     };
-    for (const inst of [
-      exec(toWasm(thBase, { shared: true, useThreads: true }), thImports),
-      exec(toJs(thBase, { shared: true, useThreads: true }), thImports),
-    ]) {
+    for (const inst of [exec(toWasm(thBase, { shared: true, useThreads: true }), thImports)]) {
       const readChunk = (c: number) =>
         new DataView(
           inst.segments.out_chunks[c].buffer,

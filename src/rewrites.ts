@@ -2218,23 +2218,18 @@ export function lowerSIMD(
     } else if (isOp(node, 'shuffle')) {
       const p = prev;
       const nodePattern = node.opts.pattern as number[];
-      // names inside dimensions?
-      const d = utils.NamedDimensions({
-        arg: node.args.length,
-        chunk: lanes,
-        idx: laneSize,
-      });
-      const patternIndices = d.chunks(
-        'idx',
-        nodePattern.map((i: number) => d.key.decode(i))
-      );
+      const vecBytes = lanes * laneSize;
       const nodePrev: any[] = [];
-      for (const elm of patternIndices) {
+      for (let off = 0; off < nodePattern.length; off += laneSize) {
         const args = [];
         const elmPat = [];
         const argPosMap: Record<string, number> = {};
         let lastArgPos = 0;
-        for (const { arg, chunk, idx } of elm) {
+        for (let k = 0; k < laneSize; k++) {
+          const i = nodePattern[off + k];
+          const arg = Math.trunc(i / vecBytes);
+          const chunk = Math.trunc(i / laneSize) % lanes;
+          const idx = i % laneSize;
           if (argPosMap[`${arg}-${chunk}`] === undefined) {
             args.push(p[arg]![chunk]); // arguments of new element
             argPosMap[`${arg}-${chunk}`] = lastArgPos++;
@@ -3240,7 +3235,6 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
           src.opts.lane === undefined &&
           !src.opts.swapEndianness &&
           !src.opts.zeroLoad &&
-          !src.opts.use32x2 &&
           !src.opts.splatLoad
         ) {
           const loadBits = src.opts.size ?? types.sizeof(src.type) * 8;

@@ -727,12 +727,17 @@ describe('WASM', () => {
     deepStrictEqual(wasmMod.call_mul(), 2 * 579);
     deepStrictEqual(wasmMod.memory.buffer instanceof SharedArrayBuffer, true);
     deepStrictEqual(wasmMod.memory.buffer === sabMem.buffer, true);
-    // Exact same API on js
-    const jsMod = js.exec(js.wrapModule(def, js.createJS(def), {}), { env });
+    // Exact same API on js (with non-shared imported memory; shared memory is Wasm-only)
+    throws(() => js.createJS(def), /shared\/threaded memory is not supported/);
+    const jsDef = { ...def, memory: { ...def.memory, shared: false } };
+    const abMem = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+    const jsMod = js.exec(js.wrapModule(jsDef, js.createJS(jsDef), {}), {
+      env: { _memory: abMem, add },
+    });
     deepStrictEqual(jsMod.call_add(), 579);
     deepStrictEqual(jsMod.call_mul(), 2 * 579);
-    deepStrictEqual(jsMod.memory.buffer instanceof SharedArrayBuffer, true);
-    deepStrictEqual(jsMod.memory.buffer === sabMem.buffer, true);
+    deepStrictEqual(jsMod.memory.buffer instanceof ArrayBuffer, true);
+    deepStrictEqual(jsMod.memory.buffer === abMem.buffer, true);
   });
   it('data section', () => {
     const payloadA = new Uint8Array([0x11, 0x22, 0x33, 0x44]);

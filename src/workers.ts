@@ -1,5 +1,5 @@
 import * as P from 'micro-packed';
-import { toJs, toWasm, type CompilerOpts } from './codegen.ts';
+import { toWasm, type CompilerOpts } from './codegen.ts';
 import { genObject, type ImportEmbed } from './js.ts';
 import type { ArraySpec, FnDef, Scope, StructSpec, Val } from './module.ts';
 import { array, Module, scalar, struct } from './module.ts';
@@ -49,7 +49,7 @@ type WorkerFunctions = {
   _worker_notify: FnDef<['u32', 'u32'], Val<'u32'>>;
   stopWorker: FnDef<['u32'], void>;
 };
-type WorkerPool = { js: ReturnType<typeof toJs>; wasm: ReturnType<typeof toWasm> };
+type WorkerPool = { wasm: ReturnType<typeof toWasm> };
 
 const workerBit = (f: Scope, wid: any) => {
   const { u32 } = f.types;
@@ -880,9 +880,7 @@ if (msg.data.type==='install') {
   for (const k in msg.data.registry) {
     if (registry[k]) throw new Error('worker('+workerId+') module '+k+' already installed');
     const {code, memory} = msg.data.registry[k];
-    const getInstanceJS = (code, _imports)=>(new Function('_imports', "return ("+code+")(_imports)"))(_imports);
-    const getInstanceWASM = (code, _imports)=>new WebAssembly.Instance(code instanceof WebAssembly.Module ? code : new WebAssembly.Module(code), _imports);
-    registry[k] = (typeof code==='string' ? getInstanceJS : getInstanceWASM)(code, {env: {..._imports.env, _memory: memory}});
+    registry[k] = new WebAssembly.Instance(code instanceof WebAssembly.Module ? code : new WebAssembly.Module(code), {env: {..._imports.env, _memory: memory}});
     const r1 = instance.exports.workerInstalled(workerId, +k);
   }
   instance.exports.initWorker(workerId, 0, 0);
@@ -893,9 +891,9 @@ if (msg.data.type==='install') {
 };
 
 /**
- * Builds the worker-pool helper modules for JS and Wasm backends.
+ * Builds the worker-pool helper module for the Wasm backend.
  *
- * @returns Generated JS and Wasm worker-pool sources.
+ * @returns Generated Wasm worker-pool source.
  * @example
  * ```js
  * buildPool();
@@ -903,41 +901,28 @@ if (msg.data.type==='install') {
  */
 export function buildPool(): WorkerPool {
   return {
-    js: toJs(genPool(POOL_OPTS), POOL_OPTS),
     wasm: toWasm(genPool(POOL_OPTS), POOL_OPTS),
   };
 }
 
 /**
- * Generates worker initialization boilerplate for threaded wrappers.
+ * Generates worker initialization boilerplate for threaded Wasm wrappers.
  *
- * @param platform - Backend platform whose worker instances will be created.
  * @param importEmbed - Embedded import callbacks by module name.
  * @param opts - Compiler options. {@link CompilerOpts}
  * @returns JavaScript source for worker setup, or an empty string when threads are disabled.
  * @example
  * ```js
- * initWorkers('js', { env: {} }, {});
+ * initWorkers({ env: {} }, {});
  * ```
  */
-export function initWorkers(
-  platform: 'wasm' | 'js',
-  importEmbed: ImportEmbed,
-  opts: CompilerOpts
-): string {
-  if (typeof platform !== 'string')
-    throw new TypeError(`"platform" expected string, got type=${typeof platform}`);
-  if (platform !== 'js' && platform !== 'wasm')
-    throw new RangeError(`"platform" expected js or wasm, got ${platform}`);
+export function initWorkers(importEmbed: ImportEmbed, opts: CompilerOpts): string {
   if (importEmbed !== undefined && !P.utils.isPlainObject(importEmbed))
     throw new TypeError(`"importEmbed" expected object, got type=${typeof importEmbed}`);
   if (!P.utils.isPlainObject(opts))
     throw new TypeError(`"opts" expected object, got type=${typeof opts}`);
   if (!opts.useThreads) return '';
-  let modInit = `const getInstance = (code, _imports)=>`;
-  if (platform === 'wasm')
-    modInit += `new WebAssembly.Instance(code instanceof WebAssembly.Module ? code : new WebAssembly.Module(code), _imports);`;
-  else modInit += `(new Function('_imports', "return ("+code+")(_imports)"))(_imports);`;
+  const modInit = `const getInstance = (code, _imports)=>new WebAssembly.Instance(code instanceof WebAssembly.Module ? code : new WebAssembly.Module(code), _imports);`;
 
   const workerSrc = `(self)=>{
   ${opts.customWorkerCodeInit || ''};
@@ -996,7 +981,7 @@ _imports.env._worker_onlineBridge = ()=>{
 
 function initWorkers(limit = 32) {
   if (pool) {
-    _poolId = pool.install(${platform === 'wasm' ? 'module' : 'code'}, instance.exports.memory);
+    _poolId = pool.install(module, instance.exports.memory);
     return _poolId;
   }
   (async ()=>{
@@ -1042,7 +1027,7 @@ function initWorkers(limit = 32) {
         const w = initWorker && initWorker();
         if (!w) break;
         const id = workers.push(w);
-        w.postMessage({ type: 'init', id, memory: instance.exports.memory, code: ${platform === 'wasm' ? 'module' : 'code'} });
+        w.postMessage({ type: 'init', id, memory: instance.exports.memory, code: module });
         if (_imports.env && _imports.env.onWorkerInstall) _imports.env.onWorkerInstall(w, id);
         if (typeof w.unref === 'function') w.unref();
       }
