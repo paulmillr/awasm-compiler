@@ -44,20 +44,6 @@ export function deepFreeze<T>(obj: T): T {
 }
 
 /**
- * Reinterprets a typed array as bytes without copying.
- *
- * @param arr - Typed array whose backing buffer is reused.
- * @returns A `Uint8Array` view over the same backing buffer region.
- * @example
- * ```js
- * u8(new Uint16Array([0x1234]));
- * ```
- */
-export function u8(arr: TypedArray): Uint8Array {
-  return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-}
-
-/**
  * Reinterprets a typed array as 32-bit words without copying.
  *
  * @param arr - Typed array whose backing buffer is reused.
@@ -147,65 +133,6 @@ export function deepClone<T>(value: T): T {
   return out as T;
 }
 
-type RevObj<T extends Record<string, string | number>> = {
-  [K in T[keyof T]]: Extract<keyof T, string>;
-};
-/** Bidirectional string mapping helper returned by `mapCoder`. */
-export type MapCoder<T extends Record<string, string>> = {
-  /** Forward mapping from source names to encoded names. */
-  direct: T;
-  /** Reverse mapping from encoded names back to source names. */
-  reverse: RevObj<T>;
-  /**
-   * Encodes a known source name, throwing on unknown input.
-   *
-   * @param from - Source name to encode.
-   * @returns Encoded name.
-   */
-  encode(from: keyof T): T[keyof T];
-  /**
-   * Decodes a known encoded name, throwing on unknown input.
-   *
-   * @param to - Encoded name to decode.
-   * @returns Source name.
-   */
-  decode(to: T[keyof T]): RevObj<T>[T[keyof T]];
-  /**
-   * Encodes a source name, returning `undefined` on unknown input.
-   *
-   * @param from - Source name to encode.
-   * @returns Encoded name or `undefined`.
-   */
-  encodeSilent(from: string): T[keyof T] | undefined;
-  /**
-   * Decodes an encoded name, returning `undefined` on unknown input.
-   *
-   * @param to - Encoded name to decode.
-   * @returns Source name or `undefined`.
-   */
-  decodeSilent(to: string): RevObj<T>[T[keyof T]] | undefined;
-};
-
-/**
- * Reverses a string or number mapping, rejecting duplicate output keys.
- *
- * @param obj - Mapping to reverse.
- * @returns Object whose keys are the original values and whose values are the original keys.
- * @throws If two input keys map to the same output key. {@link Error}
- * @example
- * ```js
- * reverseObject({ read: 'r', write: 'w' });
- * ```
- */
-export function reverseObject<T extends Record<string, string | number>>(obj: T): RevObj<T> {
-  const res = {} as any;
-  for (const k in obj) {
-    if (res[obj[k]] !== undefined) throw new Error('duplicate key');
-    res[obj[k]] = k;
-  }
-  return res;
-}
-
 const floatLE = (size: 4 | 8): P.CoderType<number> =>
   P.wrap({
     size,
@@ -241,49 +168,6 @@ const floatLE = (size: 4 | 8): P.CoderType<number> =>
 export const F32LE: P.CoderType<number> = /* @__PURE__ */ floatLE(4);
 /** Little-endian IEEE-754 coder that accepts every binary64 NaN payload. */
 export const F64LE: P.CoderType<number> = /* @__PURE__ */ floatLE(8);
-
-/**
- * Builds a bidirectional micro-packed coder from a string mapping.
- *
- * @param obj - Mapping from source names to encoded names.
- * @returns Coder with direct, reverse, throwing, and silent conversion helpers.
- * @throws If decoding or encoding sees an unknown element. {@link Error}
- * @example
- * ```js
- * const coder = mapCoder({ read: 'r', write: 'w' });
- * coder.encode('read');
- * ```
- */
-export function mapCoder<T extends Record<string, string>>(obj: T): MapCoder<T> {
-  const r = reverseObject(obj);
-  return {
-    direct: obj,
-    reverse: r,
-    encode(from: keyof T) {
-      if (typeof (from as unknown) !== 'string')
-        throw new TypeError('"from" expected string, got type=' + typeof from);
-      if (obj[from] === undefined)
-        throw new Error(
-          `mapCoder: unknown element=${from.toString()} expected ${Object.keys(obj)}`
-        );
-      return obj[from];
-    },
-    decode(to: T[keyof T]) {
-      if (typeof to !== 'string')
-        throw new TypeError('"to" expected string, got type=' + typeof to);
-      if (r[to] === undefined)
-        throw new Error(`mapCoder: unknown element=${to} expected ${Object.keys(r)}`);
-      return r[to];
-    },
-    encodeSilent: (from: string) => obj[from] as T[keyof T] | undefined,
-    decodeSilent: (to: string) => (r as any)[to] as RevObj<T>[T[keyof T]] | undefined,
-  } satisfies P.Coder<keyof T, keyof RevObj<T>> & {
-    direct: T;
-    reverse: RevObj<T>;
-    encodeSilent: (from: string) => T[keyof T] | undefined;
-    decodeSilent: (to: string) => RevObj<T>[T[keyof T]] | undefined;
-  };
-}
 
 /**
  * Splits an array into contiguous chunks.
@@ -382,271 +266,6 @@ export function last<T>(xs: T[]): T {
 }
 
 /** Name-based encoder for fixed-order tuples. */
-export type Named<N extends readonly string[]> = {
-  /**
-   * Converts a tuple into a record keyed by the configured names.
-   *
-   * @param lst - Tuple values in configured order.
-   * @returns Record keyed by configured names.
-   */
-  encode<T>(lst: T[]): Record<N[number], T>;
-  /**
-   * Converts a keyed record back into tuple order.
-   *
-   * @param obj - Record keyed by configured names.
-   * @returns Tuple values in configured order.
-   */
-  decode<T>(obj: Record<N[number], T>): T[];
-};
-/**
- * Creates name-based encoders for fixed-order tuples.
- *
- * @param names - Tuple field names in encoding order.
- * @returns Object with tuple-to-record and record-to-tuple conversion helpers.
- * @example
- * ```js
- * const xy = named(['x', 'y']);
- * xy.encode([1, 2]);
- * ```
- */
-export const named = <const N extends string[]>(names: N): Named<N> => {
-  aarray(names, 'names');
-  type K = N[number];
-  return {
-    encode<T>(lst: T[]): Record<K, T> {
-      aarray(lst, 'lst');
-      if (lst.length !== names.length) throw new Error('arr size mismatch');
-      const r = {} as Record<K, T>;
-      for (let i = 0; i < names.length; i++) (r as any)[names[i]] = lst[i];
-      return r;
-    },
-    decode<T>(obj: Record<K, T>): T[] {
-      if (!P.utils.isPlainObject(obj))
-        throw new TypeError(`"obj" expected object, got type=${typeof obj}`);
-      const out = [];
-      for (const n of names) out.push((obj as any)[n]);
-      return out;
-    },
-  } as const;
-};
-type Nest<T, D extends readonly unknown[]> = D extends readonly [any, ...infer R]
-  ? Array<Nest<T, R>>
-  : T;
-/** Helper bundle returned by `Dimensions`. */
-export type DimensionsRes<D extends readonly number[]> = {
-  /** Dimension sizes in row-major order. */
-  readonly dims: D;
-  /** Total element count. */
-  readonly cardinality: number;
-  /** Row-major stride for each dimension. */
-  readonly strides: number[];
-  /**
-   * Reads a nested value at multidimensional coordinates.
-   *
-   * @param obj - Nested array to read.
-   * @param keys - Coordinates to read.
-   * @returns Value at `keys`.
-   */
-  readonly get: <T>(obj: Nest<T, D>, keys: number[]) => T;
-  /**
-   * Writes a nested value at multidimensional coordinates.
-   *
-   * @param obj - Nested array to update.
-   * @param keys - Coordinates to write.
-   * @param value - Replacement value.
-   */
-  readonly set: <T>(obj: Nest<T, D>, keys: number[], value: T) => void;
-  /** Converts between multidimensional coordinates and flat indexes. */
-  readonly key: {
-    /** Encodes coordinates into a flat index. */
-    readonly encode: (idx: number[]) => number;
-    /** Decodes a flat index into coordinates. */
-    readonly decode: (i: number) => number[];
-  };
-  /** Converts between nested arrays and flat value lists. */
-  readonly flat: {
-    /** Flattens a nested array in row-major order. */
-    readonly encode: <T>(x: Nest<T, D>) => T[];
-    /** Rebuilds a nested array from a flat row-major list. */
-    readonly decode: <T>(lst: T[]) => Nest<T, D>;
-  };
-  /**
-   * Iterates all coordinates with their flat index.
-   *
-   * @param cb - Callback receiving flat index and coordinates.
-   */
-  readonly iter: (cb: (flat: number, idx: number[]) => void) => void;
-};
-
-/**
- * Creates row-major index helpers for fixed multidimensional arrays.
- *
- * @param dims - Positive safe-integer dimension sizes.
- * @returns Helpers for flat keys, nested-array flattening, and coordinate iteration.
- * @throws If dimensions or coordinates are outside the valid integer domain. {@link Error}
- * @example
- * ```js
- * const d = Dimensions(2, 3);
- * d.key.encode([1, 2]);
- * ```
- */
-export function Dimensions<const D extends number[]>(...dims: D): DimensionsRes<D> {
-  if (dims.length === 0) throw new Error('no dimensions');
-  let cardinality = 1;
-  for (const d of dims) {
-    // Fractional coordinates produce fractional flat keys, which are not array positions.
-    if (!Number.isSafeInteger(d) || d < 1) throw new Error('wrong dimension size: ' + d);
-    cardinality *= d;
-    if (!Number.isSafeInteger(cardinality))
-      throw new Error('wrong dimension cardinality: ' + cardinality);
-  }
-  const L = dims.length;
-  // strides[i] = product(dims[i+1..])
-  const strides: number[] = new Array(L);
-  {
-    let s = 1;
-    for (let i = L - 1; i >= 0; i--) {
-      strides[i] = s;
-      s *= dims[i];
-    }
-  }
-  const checkIdx = (idx: number[]): void => {
-    aarray(idx, 'idx');
-    if (idx.length !== L) throw new Error('wrong number of dimensions');
-    for (let i = 0; i < L; i++) {
-      const v = idx[i] as number;
-      if (!Number.isSafeInteger(v) || v < 0 || v >= dims[i])
-        throw new Error('wrong dimension position');
-    }
-  };
-  const flatKey = {
-    encode(idx: number[]): number {
-      checkIdx(idx);
-      let acc = 0;
-      for (let i = 0; i < L; i++) acc += (idx[i] as number) * strides[i];
-      if (acc < 0 || acc >= cardinality) throw new Error('idx key bounds');
-      return acc;
-    },
-    decode(i: number): number[] {
-      if (!Number.isSafeInteger(i) || i < 0 || i >= cardinality) throw new Error('idx key bounds');
-      const out = [];
-      for (let k = 0; k < L; k++) out.push(Math.trunc(i / strides[k]) % dims[k]) as number;
-      checkIdx(out);
-      return out;
-    },
-  } as const; // satisfies P.Coder<Index<D>, number>
-  // Iterates all points (flat,index). This version uses decode; see fastIter below.
-  const iter = (cb: (flat: number, idx: number[]) => void): void => {
-    if (typeof cb !== 'function')
-      throw new TypeError(`"cb" expected function, got type=${typeof cb}`);
-    for (let i = 0; i < cardinality; i++) cb(i, flatKey.decode(i));
-  };
-  const getAt = <T>(obj: Nest<T, D>, keys: number[]): T => {
-    aarray(obj, 'obj');
-    checkIdx(keys);
-    let o: any = obj;
-    for (let k = 0; k < L; k++) o = o[keys[k] as number];
-    return o as T;
-  };
-  const setAt = <T>(obj: Nest<T, D>, keys: number[], value: T): void => {
-    aarray(obj, 'obj');
-    checkIdx(keys);
-    let o: any = obj;
-    for (let k = 0; k < L - 1; k++) {
-      const key = keys[k] as number | string;
-      const nk = keys[k + 1] as number | string;
-      if (o[key] === undefined) o[key] = typeof nk === 'number' ? [] : {};
-      o = o[key];
-    }
-    o[keys[L - 1] as number | string] = value;
-  };
-  const flat = {
-    encode<T>(x: Nest<T, D>): T[] {
-      aarray(x, 'x');
-      const out: T[] = new Array(cardinality);
-      iter((i, k) => {
-        out[i] = getAt(x, k);
-      });
-      return out;
-    },
-    decode<T>(lst: T[]): Nest<T, D> {
-      aarray(lst, 'lst');
-      if (lst.length !== cardinality) throw new Error('lst.length');
-      const out: any = [];
-      iter((i, k) => {
-        setAt(out, k, lst[i]);
-      });
-      return out as Nest<T, D>;
-    },
-  } as const;
-
-  return {
-    dims,
-    cardinality,
-    strides: strides as number[],
-    get: getAt,
-    set: setAt,
-    key: flatKey,
-    flat,
-    iter,
-  } as const;
-}
-type NamedIndex<O extends Record<string, number>> = { [P in keyof O & string]: number };
-/** Helper bundle returned by `NamedDimensions`. */
-export type NamedDimensionsRes<O extends Record<string, number>> = Omit<
-  DimensionsRes<readonly number[]>,
-  'key' | 'iter'
-> & {
-  readonly key: P.Coder<NamedIndex<O>, number>;
-  readonly iter: (cb: (flat: number, idx: NamedIndex<O>) => void) => void;
-  readonly chunks: <T>(name: keyof O & string, lst: T[]) => T[][];
-};
-/**
- * Creates row-major index helpers whose coordinates are named object fields.
- *
- * @param o - Mapping from coordinate names to positive safe-integer dimension sizes.
- * @returns Dimension helpers that encode and iterate named coordinates.
- * @throws If dimensions or coordinates are outside the valid integer domain. {@link Error}
- * @example
- * ```js
- * const d = NamedDimensions({ row: 2, col: 3 });
- * d.key.encode({ row: 1, col: 2 });
- * ```
- */
-export function NamedDimensions<const O extends Record<string, number>>(
-  o: O
-): NamedDimensionsRes<O> {
-  if (!P.utils.isPlainObject(o)) throw new TypeError(`"o" expected object, got type=${typeof o}`);
-  type K = keyof O & string;
-
-  const names = Object.keys(o) as K[];
-  const dims = names.map((k) => o[k]) as unknown as readonly number[];
-
-  const nd = named(names as K[]);
-  const d = Dimensions(...dims);
-  const keyNamed: P.Coder<NamedIndex<O>, number> = {
-    encode: (idx) => d.key.encode(nd.decode(idx)),
-    decode: (flat) => nd.encode(d.key.decode(flat)) as NamedIndex<O>,
-  };
-  return {
-    ...d,
-    key: keyNamed,
-    iter: (cb: (flat: number, idx: NamedIndex<O>) => void) => {
-      if (typeof cb !== 'function')
-        throw new TypeError(`"cb" expected function, got type=${typeof cb}`);
-      d.iter((flat, tIdx) => cb(flat, nd.encode<number>(tIdx as any) as NamedIndex<O>));
-    },
-    chunks<T>(name: K, lst: T[]) {
-      if (typeof name !== 'string')
-        throw new TypeError(`"name" expected string, got type=${typeof name}`);
-      aarray(lst, 'lst');
-      const dim = names.indexOf(name);
-      if (dim < 0) throw new Error('unknown dimension:' + name);
-      return chunks(lst, dims[dim]);
-    },
-  };
-}
-
 /**
  * Rounds a byte position up to an alignment boundary.
  *
@@ -779,33 +398,10 @@ export const Shape = <T>(isVal: (val: unknown) => val is T): ShapeCoder<T> => {
   };
 };
 
-type BitSetOps<K extends string> = {
-  domain: readonly K[];
-  key2bit: Record<K, number>;
-  encode(s: Iterable<K>): number;
-  decode(m: number): Set<K>;
-  ZERO: number;
-  MASK: number;
-  has(m: number, k: K): boolean;
-  add(m: number, k: K): number;
-  delete(m: number, k: K): number;
-  toggle(m: number, k: K): number;
-  or(...ms: number[]): number;
-  and(...ms: number[]): number;
-  xor(...ms: number[]): number;
-  not(m: number): number;
-  maskOf(...ks: K[]): number;
-  combine(AND: number, OR: number, ...ms: number[]): number;
-};
-
-type PathFlags = { w: 'weak'; s: 'sticky' };
-type PathFlag = PathFlags[keyof PathFlags];
 type PathDecoded = { path: number[]; mask: number };
 type PathParent = { parent: string; current: number; mask: number };
 type PathScan = { split: number; mask: number };
 type PathAPI = {
-  flags: MapCoder<PathFlags>;
-  bs: BitSetOps<PathFlag>;
   cache: {
     decode: Map<string, PathDecoded>;
     parent: Map<string, PathParent>;
@@ -814,7 +410,6 @@ type PathAPI = {
   encode(path: number[], mask?: number): string;
   _encode(path: number[], mask?: number): string;
   _scanSuffix(token: string): PathScan;
-  _flagsSuffix(mask: number): string;
   _setFlagsOnBase(base: string, mask: number): string;
   _base(token: string): string;
   _depth(token: string): number;
@@ -827,10 +422,8 @@ type PathAPI = {
   cmp(a: string, b: string): number;
   merge(...args: string[]): Set<string>;
   isParent(parent: string, child: string): boolean;
-  isSiblings(paths: Set<string>): boolean;
   mapParent(oldParent: string, newParent: string, child: string): string;
   normDepth(cur: string, n: string): string;
-  hasFlag(idx: string, flag: string): boolean;
   addFlagsFrom(idx: string, from: string): string;
   cleanCache(): void;
 };
@@ -840,52 +433,11 @@ type PathAPI = {
  *
  * @example
  * ```js
- * const token = Path.encode([1, 2], Path.bs.maskOf('weak'));
+ * const token = Path.encode([1, 2], Path.getFlags(['weak']));
  * Path.decode(token);
  * ```
  */
 export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
-  flags: /* @__PURE__ */ mapCoder({ w: 'weak', s: 'sticky' } as const),
-  bs: /* @__PURE__ */ ((): BitSetOps<PathFlag> => {
-    const domain = ['weak', 'sticky'] as const;
-    const key2bit = { weak: 1, sticky: 2 };
-    const MASK = 3;
-    return {
-      domain,
-      key2bit,
-      encode: (s: Iterable<PathFlag>) => {
-        let m = 0;
-        for (const k of s) m |= key2bit[k];
-        return m >>> 0;
-      },
-      decode: (m: number) => {
-        const out = new Set<PathFlag>();
-        for (let i = 0; i < domain.length; i++) if (m & (1 << i)) out.add(domain[i]);
-        return out;
-      },
-      ZERO: 0,
-      MASK,
-      has: (m: number, k: PathFlag) => (m & key2bit[k]) !== 0,
-      add: (m: number, k: PathFlag) => (m | key2bit[k]) >>> 0,
-      delete: (m: number, k: PathFlag) => (m & ~key2bit[k]) >>> 0,
-      toggle: (m: number, k: PathFlag) => (m ^ key2bit[k]) >>> 0,
-      or: (...ms: number[]) => ms.reduce((a, b) => (a | b) >>> 0, 0) >>> 0,
-      and: (...ms: number[]) => ms.reduce((a, b) => (a & b) >>> 0, MASK) & MASK,
-      xor: (...ms: number[]) => ms.reduce((a, b) => (a ^ b) >>> 0, 0) >>> 0,
-      not: (m: number) => (~m & MASK) >>> 0,
-      maskOf: (...ks: PathFlag[]) => ks.reduce((m, k) => (m | key2bit[k]) >>> 0, 0) >>> 0,
-      combine: (AND: number, OR: number, ...ms: number[]) => {
-        let andAcc = MASK,
-          orAcc = 0;
-        for (let i = 0; i < ms.length; i++) {
-          const m = ms[i] >>> 0;
-          andAcc &= m;
-          orAcc |= m;
-        }
-        return ((andAcc & AND) | (orAcc & OR)) >>> 0;
-      },
-    };
-  })(),
   // TODO: Those are unbound, works for now, worth cleaning after
   cache: {
     decode: /* @__PURE__ */ new Map() as Map<string, PathDecoded>,
@@ -894,12 +446,7 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
   },
   _encode(path: number[], mask: number = 0): string {
     const base = path.join('.');
-    if (!mask) return base;
-    // canonical order = insertion order of short->long mapping
-    let fstr = '';
-    for (const k in this.flags.direct)
-      if (this.bs.has(mask, (this.flags.direct as any)[k])) fstr += k;
-    return base + fstr;
+    return mask & 1 ? `${base}w` : base;
   },
   encode(path: number[], mask: number = 0): string {
     if (!Array.isArray(path)) throw new Error('Path.encode: path must be non-empty number[]');
@@ -908,49 +455,24 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
     return this._encode(path, mask);
   },
   _scanSuffix(token: string): { split: number; mask: number } {
-    const last = token[token.length - 1];
-    if (last !== 'w' && last !== 's') return { split: token.length, mask: this.bs.ZERO };
-    let i = token.length;
-    let mask = this.bs.ZERO;
-    const direct = this.flags.direct as Record<string, string>; // short -> long
-    const enc = this.flags.encode;
-    // walk backwards while next char is a known short flag
-    for (;;) {
-      const j = i - 1;
-      if (j < 0) break;
-      const ch = token[j];
-      if (!direct[ch]) break; // NOT a short flag -> stop
-      mask = this.bs.add(mask, enc(ch as any)); // accumulate into bitmask
-      i = j;
-    }
-    return { split: i, mask };
-  },
-  // add inside Path
-  _flagsSuffix(mask: number): string {
-    if (!mask) return '';
-    let f = '';
-    for (const k in this.flags.direct) {
-      if (this.bs.has(mask, (this.flags.direct as any)[k])) f += k;
-    }
-    return f;
+    if (token.endsWith('w')) return { split: token.length - 1, mask: 1 };
+    return { split: token.length, mask: 0 };
   },
   _setFlagsOnBase(base: string, mask: number): string {
-    const suf = this._flagsSuffix(mask);
-    return suf ? base + suf : base;
+    return mask & 1 ? `${base}w` : base;
   },
   _base(token: string): string {
-    const { split } = this._scanSuffix(token);
-    return token.slice(0, split);
+    return token.endsWith('w') ? token.slice(0, -1) : token;
   },
   _depth(token: string): number {
-    const { split } = this._scanSuffix(token);
+    const split = token.endsWith('w') ? token.length - 1 : token.length;
     if (!split) return 0;
     let res = 1;
     for (let i = 0; i < split; i++) if (token[i] === '.') res++;
     return res;
   },
   _hasFlag(token: string, flag: string) {
-    return this.bs.has(this._scanSuffix(token).mask, flag as any);
+    return flag === 'weak' && token.endsWith('w');
   },
   decode(token: string): { path: number[]; mask: number } {
     if (typeof token !== 'string')
@@ -961,7 +483,6 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
     const base = token.slice(0, split);
     const path: number[] = [];
     if (base) {
-      // same split('.') approach; you can swap to a manual parse later if needed
       const parts = base.split('.');
       for (let i = 0; i < parts.length; i++) {
         const s = parts[i],
@@ -976,28 +497,21 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
     return res;
   },
   getFlags(flags: string[]): number {
-    let res = this.bs.ZERO;
-    for (const f of flags) res = this.bs.or(res, this.bs.maskOf(f as any));
-    return res;
+    return flags.includes('weak') ? 1 : 0;
   },
   addFlags(token: string, toAdd: number = 0): string {
-    const { split, mask } = this._scanSuffix(token);
-    const base = token.slice(0, split);
-    return this._setFlagsOnBase(base, this.bs.or(mask, toAdd));
+    return toAdd & 1 ? (token.endsWith('w') ? token : `${token}w`) : token;
   },
   stripFlags(token: string, remove?: Iterable<string>): string {
     if (!remove) {
       let res = this.cache.noFlags.get(token);
       if (res) return res;
-      const { split } = this._scanSuffix(token);
-      res = token.slice(0, split);
+      res = this._base(token);
       this.cache.noFlags.set(token, res);
       return res;
     }
-    const { split, mask } = this._scanSuffix(token);
-    let m = mask;
-    for (const f of remove) m = this.bs.delete(m, f as any);
-    return this._setFlagsOnBase(token.slice(0, split), m);
+    for (const f of remove) if (f === 'weak') return this._base(token);
+    return token;
   },
   parent(token: string): { parent: string; current: number; mask: number } {
     const hit = this.cache.parent.get(token);
@@ -1007,9 +521,8 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
     const dot = token.lastIndexOf('.', split - 1);
     let parent: string, current: number;
     if (dot < 0) {
-      // top-level like '3[w|s]*'
       parent = '';
-      current = Number(token.slice(0, split)); // fast enough; you can swap to a manual parse if needed
+      current = Number(token.slice(0, split));
     } else {
       parent = token.slice(0, dot); // exact base substring (no flags)
       current = Number(token.slice(dot + 1, split));
@@ -1019,11 +532,6 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
     return res;
   },
   // numeric lexicographic order
-  // Return < 0: treat a < b (a comes before b).
-  // Return 0: treat a == b (order unchanged).
-  // Return > 0: treat a > b (a comes after b).
-  // tokens.sort((a, b) => Path.cmp(a, b));          // ascending
-  // tokens.sort((a, b) => -Path.cmp(a, b));         // descending
   cmp(a: string, b: string): number {
     const pa = this.decode(a).path;
     const pb = this.decode(b).path;
@@ -1034,47 +542,23 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
     return 0;
   },
   merge(...args: string[]): Set<string> {
-    type Acc = { andMask: number; orMask: number };
-    const buckets: Record<string, Acc> = Object.create(null);
-    const AND = this.bs.maskOf('weak');
-    const OR = this.bs.maskOf('sticky');
-
+    const buckets: Record<string, number> = Object.create(null);
     for (const tok of args) {
       const { split, mask } = this._scanSuffix(tok);
       const base = tok.slice(0, split);
-      const b = (buckets[base] ||= { andMask: this.bs.MASK, orMask: 0 });
-      b.andMask &= mask;
-      b.orMask |= mask;
+      buckets[base] = (buckets[base] ?? 1) & mask;
     }
-
     const out = new Set<string>();
-    for (const base in buckets) {
-      const b = buckets[base];
-      const m = ((b.andMask & AND) | (b.orMask & OR)) >>> 0;
-      // no decode(base), no encode(path,...)
-      out.add(this._setFlagsOnBase(base, m));
-    }
+    for (const base in buckets) out.add(this._setFlagsOnBase(base, buckets[base]));
     return out;
   },
   // Returns true if 'child' is inside of 'parent' at any level
   // Self is not parent of itself.
-  // TODO: pretty much child.startsWith(parent), but '45.1 vs 45.19'
   isParent(parent: string, child: string): boolean {
     const p = this._base(parent);
     const c = this._base(child);
     if (p === '') return c !== '';
     return c.length > p.length && c.startsWith(p) && c[p.length] === '.';
-  },
-  // Returns true if all paths has same "base":
-  // - '1, 2, 3.1.2.3', but not '1.2, 2.3, 3.4'
-  // Expects paths to be sorted
-  isSiblings(paths: Set<string>) {
-    const res = Array.from(paths);
-    const firstParent = Path.parent(res[0]).parent;
-    for (let i = 1; i < res.length; i++) {
-      if (!Path.isParent(firstParent, res[i])) return false;
-    }
-    return true;
   },
   mapParent(oldParent: string, newParent: string, child: string): string {
     const oldBase = this._base(oldParent);
@@ -1104,18 +588,8 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
     // normalize n to its node just under the divergence (e.g., 55.32 from 55.32.163)
     return Path._encode(o.path.slice(0, i + 1), o.mask);
   },
-  hasFlag(idx: string, flag: string) {
-    const res = Path.decode(idx);
-    return this.bs.has(res.mask, flag as any);
-  },
   addFlagsFrom(idx: string, from: string) {
-    // grab masks without allocating paths/sets
-    const a = this._scanSuffix(idx); // { split, mask } for idx
-    const b = this._scanSuffix(from); // { split, mask } for from
-    // keep idx's base; OR the flags
-    const base = idx.slice(0, a.split);
-    const m = this.bs.or(a.mask, b.mask);
-    return this._setFlagsOnBase(base, m);
+    return from.endsWith('w') && !idx.endsWith('w') ? `${idx}w` : idx;
   },
   cleanCache() {
     this.cache.decode.clear();
@@ -1215,7 +689,6 @@ export class TreeDAG<T> {
   private stackNodes: TreeNode<T>[];
   stableId = 0;
   version = 0;
-  toposortType: 'tiers' | 'alap' | 'default' = 'default';
   usedBy: Map<string, Set<string>>;
   usedWeak: Map<string, Set<string>>;
   addCache: Map<string, Map<string, string>>;
@@ -1321,7 +794,7 @@ export class TreeDAG<T> {
     return cur!;
   }
   weak(idx: string): string {
-    return Path.addFlags(idx, Path.bs.maskOf('weak'));
+    return Path.addFlags(idx, 1);
   }
   exists(idx: string): boolean {
     const { path } = Path.decode(idx);
@@ -1483,7 +956,6 @@ export class TreeDAG<T> {
     res.addCache = deepClone(this.addCache);
     res.dirtyScopes = deepClone(this.dirtyScopes);
     res.dirtyAddScopes = deepClone(this.dirtyAddScopes);
-    res.toposortType = this.toposortType;
     return res;
   }
   // Iterate from optional start token (absolute). Default = root.
@@ -1540,7 +1012,7 @@ export class TreeDAG<T> {
         // reconstruct tokens deterministically
         const toks: string[] = [];
         for (const [base, strength] of byBase)
-          toks.push(strength === 1 ? Path.addFlags(base, Path.bs.maskOf('weak')) : base);
+          toks.push(strength === 1 ? Path.addFlags(base, 1) : base);
         toks.sort((a, b) => Path.cmp(a, b));
         merged = new Set<string>(toks);
         cache.set(idx, merged);
@@ -1907,147 +1379,42 @@ export class TreeDAG<T> {
     return res;
   }
 
-  tiers(node: TreeNode<T>, idx: string): number[][] | undefined {
-    if (!this.isSubgraph(node)) return;
-    const left: Set<number> = new Set();
-    const processed: Set<number> = new Set();
-    const tiers = [];
-    let curTier = [];
-    const adj = this.edgeCache(node, idx)!;
-    for (let i = 0; i < node.nodes.length; i++) if (adj.has(i)) left.add(i);
-
-    for (;;) {
-      main: for (const cur of left) {
-        for (const edge of adj.get(cur)!) {
-          const { current: edgeIdx } = Path.parent(edge);
-          // tricky part here: we don't check for current tier and assume it is unprocessed
-          // otherwise (if we add cur to processed list right away, then tiers would be incorrect)
-          if (processed.has(edgeIdx)) continue;
-          continue main;
-        }
-        curTier.push(cur); // all edges are fine
-      }
-      if (!curTier.length) {
-        if (left.size) throw new Error('tiers: loop detected');
-        break;
-      }
-      tiers.push(curTier);
-      for (const i of curTier) {
-        processed.add(i);
-        left.delete(i);
-      }
-      curTier = [];
-    }
-    return tiers;
-  }
-  private revEdgeCache(node: TreeNode<T>, idx: string) {
-    if (!this.isSubgraph(node)) return;
-    const adj = this.edgeCache(node, idx)!; // reuse your cache (once)
-    const rev: Map<number, number[]> = new Map();
-    for (let i = 0; i < node.nodes.length; i++) rev.set(i, []); // keep indices stable
-    for (const [cur, es] of adj) {
-      for (const e of es) rev.get(Path.parent(e).current)!.push(cur);
-    }
-    // optional determinism
-    for (const [_k, v] of rev) v.sort((a, b) => a - b);
-    return { adj, rev };
-  }
-  toposort(idx?: string, type: 'tiers' | 'alap' | 'default' = 'default', verify = true) {
+  toposort(idx?: string, verify = true) {
     if (this.debug) this.checkUsed();
-    // console.log('USED BY (BEFORE)', this.usedBy);
     this.iter((node, idx) => {
       if (!this.isSubgraph(node)) return;
       const { path: parentPath } = idx ? Path.decode(idx) : { path: [] };
-      // rev true: ripemd160 wasm: 193 -> 290
       const mapping: TreeMapping = new Map();
       const newNodes = [];
       const q: number[] = [];
       for (let i = 0; i < node.nodes.length; i++) q.push(i);
       q.reverse(); // improves stability of ordering
       const requeued = new Set();
-      if (type === 'tiers') {
-        const tiers = this.tiers(node, idx)!;
-        // console.log(
-        //   'tiers',
-        //   tiers.map((i) => i.length)
-        // );
-        for (const cur of tiers.flat()) {
-          const curPath = Path._encode([...parentPath, cur]);
-          const curNode = node.nodes[cur];
-          mapping.set(curPath, Path._encode([...parentPath, newNodes.push(curNode) - 1]));
-        }
-      } else if (type === 'alap') {
-        const { adj, rev } = this.revEdgeCache(node, idx)!;
-        const N = node.nodes.length;
-        const placed = new Uint8Array(N);
-        // sinks: nodes with no users inside this subgraph
-        const st: number[] = [];
-        for (let i = 0; i < N; i++) {
-          if (node.nodes[i] === undefined) continue;
-          if (rev.get(i)!.length === 0) st.push(i);
-        }
-        // if no explicit sinks, fall back to all present (still correct)
-        if (!st.length) for (let i = 0; i < N; i++) if (node.nodes[i] !== undefined) st.push(i);
-        const seenPair = new Set<string>(); // LIFO-only livelock guard
-        while (st.length) {
-          const cur = st.pop()!;
-          if (placed[cur]) continue;
-          const curNode = node.nodes[cur];
-          if (curNode === undefined) continue;
-
-          // check unmet dependency (first one wins for DFS-ish shape)
-          let unmet = -1;
-          for (const e of adj.get(cur)!) {
-            const dep = Path.parent(e).current;
-            if (!placed[dep]) {
-              unmet = dep;
-              break;
-            }
+      const adj = this.edgeCache(node, idx)!;
+      main: while (q.length) {
+        const cur = q.pop()!;
+        const curNode = node.nodes[cur];
+        if (curNode === undefined) continue; // skip deleted nodes
+        const curPath = Path._encode([...parentPath, cur]);
+        if (mapping.has(curPath)) continue;
+        for (const edge of adj.get(cur)!) {
+          if (mapping.has(Path.stripFlags(edge))) continue; // already processed
+          const { current: edgeIdx } = Path.parent(edge);
+          const pair = `${cur}-${edgeIdx}`;
+          if (requeued.has(pair)) {
+            console.log('toposort/PAIR', pair);
+            throw new Error('toposort: loop detected');
           }
-          if (unmet >= 0) {
-            const key = `${cur}-${unmet}`;
-            if (seenPair.has(key)) throw new Error('toposort: loop detected (LIFO)');
-            seenPair.add(key);
-            // process dependency next, then come back to cur
-            st.push(cur, unmet);
-            continue;
-          }
-          placed[cur] = 1;
-          const oldPath = Path._encode([...parentPath, cur]);
-          const newPath = Path._encode([...parentPath, newNodes.push(curNode) - 1]);
-          mapping.set(oldPath, newPath);
+          requeued.add(pair);
+          q.push(cur, edgeIdx);
+          continue main;
         }
-      } else {
-        const adj = this.edgeCache(node, idx)!;
-        main: while (q.length) {
-          const cur = q.pop()!;
-          const curNode = node.nodes[cur];
-          if (curNode === undefined) continue; // skip deleted nodes
-          const curPath = Path._encode([...parentPath, cur]);
-          if (mapping.has(curPath)) continue;
-          for (const edge of adj.get(cur)!) {
-            if (mapping.has(Path.stripFlags(edge))) continue; // already processed
-            const { current: edgeIdx } = Path.parent(edge);
-            const pair = `${cur}-${edgeIdx}`;
-            if (requeued.has(pair)) {
-              // If same edge causes reprocessing same node more than once, we have a loop
-              // works for lifo, what about fifo?
-              console.log('toposort/PAIR', pair);
-              throw new Error('toposort: loop detected');
-            }
-            requeued.add(pair);
-            // process edge and then current again
-            // NOTE: in revOrder we don't need to push edge, it will be processed before we get to it
-            q.push(cur, edgeIdx);
-            continue main;
-          }
-          mapping.set(curPath, Path._encode([...parentPath, newNodes.push(curNode) - 1]));
-        }
-        if (newNodes.length > node.nodes.length) {
-          throw new Error(
-            `toposort: something broken. new nodes=${newNodes.length} old nodes=${node.nodes.length}`
-          );
-        }
+        mapping.set(curPath, Path._encode([...parentPath, newNodes.push(curNode) - 1]));
+      }
+      if (newNodes.length > node.nodes.length) {
+        throw new Error(
+          `toposort: something broken. new nodes=${newNodes.length} old nodes=${node.nodes.length}`
+        );
       }
       const childMapping: TreeMapping = new Map();
       // Before we set nodes, we need to collect/construct child mappings from old nodes
@@ -2096,7 +1463,7 @@ export class TreeDAG<T> {
       }
       if (!ok || !n) continue;
       if (!this.isSubgraph(n)) continue;
-      this.toposort(cur, this.toposortType, false);
+      this.toposort(cur, false);
     }
     this.check();
   }
@@ -2171,56 +1538,6 @@ export class TreeDAG<T> {
 
 // Misc
 /**
- * Splits a safe JavaScript integer into low and high unsigned 32-bit words.
- *
- * @param n - Non-negative safe integer from the JavaScript-representable u64 subset.
- * @returns Low and high 32-bit words.
- * @throws If `n` is negative or not a safe integer. {@link Error}
- * @example
- * ```js
- * splitU64(0x1_0000_0001);
- * ```
- */
-export function splitU64(n: number): { l: number; h: number } {
-  // JS numbers only represent an exact u64 subset; reject imprecise
-  // inputs before splitting.
-  if (!Number.isSafeInteger(n) || n < 0)
-    throw new Error(`splitU64: expected non-negative safe integer u64 subset, got ${n}`);
-  const l = n | 0;
-  const h = Math.floor(n / 0x100000000) | 0;
-  return { l, h };
-}
-
-/**
- * Swaps 32-bit or 64-bit words in a `DataView` from big-endian layout to little-endian layout.
- *
- * @param v - View whose contents are rewritten in place.
- * @param is64 - Whether to swap pairs of 32-bit halves as 64-bit words.
- * @example
- * ```js
- * const view = new DataView(new ArrayBuffer(8));
- * swapEndianness(view, true);
- * ```
- */
-export function swapEndianness(v: DataView, is64: boolean) {
-  if (!(v instanceof DataView)) throw new TypeError(`"v" expected DataView, got type=${typeof v}`);
-  if (typeof is64 !== 'boolean')
-    throw new TypeError(`"is64" expected boolean, got type=${typeof is64}`);
-  if (is64) {
-    for (let i = 0; i < v.byteLength; i += 8) {
-      const h = v.getUint32(i, false);
-      const l = v.getUint32(i + 4, false);
-      v.setUint32(i, l, true);
-      v.setUint32(i + 4, h, true);
-    }
-  } else {
-    for (let i = 0; i < v.byteLength; i += 4) {
-      v.setUint32(i, v.getUint32(i, false), true);
-    }
-  }
-}
-
-/**
  * Computes the greatest common divisor of two numbers.
  *
  * @param a - First integer.
@@ -2255,36 +1572,6 @@ export const gcd = (a: number, b: number): number => {
  */
 export const lcm = (a: number, b: number): number =>
   a === 0 || b === 0 ? 0 : Math.abs((a / gcd(a, b)) * b);
-
-/**
- * Computes the greatest common divisor of a list.
- *
- * @param xs - Integer list.
- * @returns Greatest common divisor, with `0` for an empty list.
- * @example
- * ```js
- * gcdAll([12, 18, 30]);
- * ```
- */
-export const gcdAll = (xs: readonly number[]): number => {
-  aarray(xs, 'xs');
-  return xs.reduce((a, b) => gcd(a, b), 0);
-};
-
-/**
- * Computes the least common multiple of a list.
- *
- * @param xs - Integer list.
- * @returns Least common multiple, with `1` for an empty list.
- * @example
- * ```js
- * lcmAll([3, 4, 6]);
- * ```
- */
-export const lcmAll = (xs: readonly number[]): number => {
-  aarray(xs, 'xs');
-  return xs.reduce((a, b) => lcm(a, b), 1);
-};
 
 /**
  * Interleaves equally sized arrays by position.
@@ -2328,31 +1615,6 @@ export function deinterleave<T>(arr: readonly T[], k: number): T[][] {
 }
 
 /**
- * Concatenates byte arrays.
- *
- * @param arrays - Byte arrays to append in order.
- * @returns New byte array containing all inputs.
- * @example
- * ```js
- * concatBytes(new Uint8Array([1]), new Uint8Array([2]));
- * ```
- */
-export function concatBytes(...arrays: Uint8Array[]): Uint8Array {
-  let sum = 0;
-  for (let i = 0; i < arrays.length; i++) {
-    const a = arrays[i];
-    sum += a.length;
-  }
-  const res = new Uint8Array(sum);
-  for (let i = 0, pad = 0; i < arrays.length; i++) {
-    const a = arrays[i];
-    res.set(a, pad);
-    pad += a.length;
-  }
-  return res;
-}
-
-/**
  * Checks whether a value is a `Uint8Array`, including Node.js `Buffer`.
  *
  * @param a - Value to inspect.
@@ -2365,31 +1627,3 @@ export function concatBytes(...arrays: Uint8Array[]): Uint8Array {
 export function isBytes(a: unknown): a is Uint8Array {
   return a instanceof Uint8Array || (ArrayBuffer.isView(a) && a.constructor.name === 'Uint8Array');
 }
-
-/**
- * Installs a throwing accessor used to catch deprecated property reads and writes.
- *
- * @param obj - Object to poison.
- * @param key - Property name to poison.
- * @example
- * ```js
- * const obj = {};
- * poisonProp(obj, 'oldField');
- * ```
- */
-export const poisonProp = (obj: any, key: string): void => {
-  Object.defineProperty(obj, key, {
-    configurable: true,
-    enumerable: false,
-    get() {
-      let name = obj && obj.name ? obj.name : '<type>';
-      let e = new Error('Accessed deprecated .' + key + ' on ' + name);
-      throw new Error(e.message + '\n' + e.stack);
-    },
-    set(v) {
-      let name = obj && obj.name ? obj.name : '<type>';
-      let e = new Error('Wrote deprecated .' + key + '=' + v + ' on ' + name);
-      throw new Error(e.message + '\n' + e.stack);
-    },
-  });
-};

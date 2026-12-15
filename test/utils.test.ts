@@ -4,90 +4,6 @@ import * as types from '../src/types.ts';
 import * as utils from '../src/utils.ts';
 
 describe('Utils', () => {
-  describe('Dimensions', () => {
-    it('basic', () => {
-      deepStrictEqual(utils.Dimensions(2, 4, 8).cardinality, 64);
-      deepStrictEqual(utils.Dimensions(3, 5, 7).cardinality, 105);
-    });
-    it('integer domain', () => {
-      throws(() => utils.Dimensions(1.5), /wrong dimension size/);
-      throws(() => utils.Dimensions(Number.MAX_SAFE_INTEGER, 2), /wrong dimension cardinality/);
-      const d = utils.Dimensions(3);
-      throws(() => d.key.encode([1.5]), /wrong dimension position/);
-      throws(() => d.key.decode(1.5), /idx key bounds/);
-      throws(() => d.get([0, 1, 2], [1.5]), /wrong dimension position/);
-      const target = [0, 1, 2];
-      throws(() => d.set(target, [1.5], 9), /wrong dimension position/);
-      deepStrictEqual(target, [0, 1, 2]);
-    });
-    it('flatKey', () => {
-      const x = utils.Dimensions(5, 3, 2);
-      const VECTORS = [
-        [0, 0, 0],
-        [0, 0, 1],
-        [0, 1, 0],
-        [0, 1, 1],
-        [0, 2, 0],
-        [0, 2, 1],
-        [1, 0, 0],
-        [1, 0, 1],
-        [1, 1, 0],
-        [1, 1, 1],
-        [1, 2, 0],
-        [1, 2, 1],
-        [2, 0, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-        [2, 1, 1],
-        [2, 2, 0],
-        [2, 2, 1],
-        [3, 0, 0],
-        [3, 0, 1],
-        [3, 1, 0],
-        [3, 1, 1],
-        [3, 2, 0],
-        [3, 2, 1],
-        [4, 0, 0],
-        [4, 0, 1],
-        [4, 1, 0],
-        [4, 1, 1],
-        [4, 2, 0],
-        [4, 2, 1],
-      ];
-      for (let i = 0; i < x.cardinality; i++) {
-        deepStrictEqual(VECTORS[i], x.key.decode(i));
-        deepStrictEqual(x.key.encode(x.key.decode(i)), i);
-      }
-    });
-    it('named', () => {
-      const d = utils.Dimensions(5, 3, 2);
-      const x1 = [3, 2, 1];
-      const x2 = { chunk: 3, lane: 2, pos: 1 };
-      const names = ['chunk', 'lane', 'pos'];
-      const n = utils.named(names);
-      deepStrictEqual(n.encode(x1), x2);
-      deepStrictEqual(n.decode(x2), x1);
-      const idx = d.key.encode(x1);
-      deepStrictEqual(utils.named(names).encode(d.key.decode(idx)), x2);
-      const nD = utils.NamedDimensions({ chunk: 5, lane: 3, pos: 2 });
-      deepStrictEqual(nD.key.decode(idx), x2);
-      deepStrictEqual(nD.key.encode(x2), idx);
-    });
-    it('flat', () => {
-      const d = utils.Dimensions(5, 3, 2);
-      const s = utils.seq(d.cardinality);
-      // prettier-ignore
-      const exp = [
-        [[0, 1], [2, 3], [4, 5]],
-        [[6, 7], [8, 9], [10, 11]],
-        [[12, 13], [14, 15], [16, 17]],
-        [[18, 19], [20, 21], [22, 23]],
-        [[24, 25], [26, 27], [28, 29]]
-      ];
-      deepStrictEqual(d.flat.decode(s), exp);
-      deepStrictEqual(d.flat.encode(exp), s);
-    });
-  });
   describe('Shape', () => {
     it('Basic', () => {
       const S = utils.Shape<number>((x): x is number => typeof x === 'number');
@@ -119,16 +35,6 @@ describe('Utils', () => {
       deepStrictEqual(S2.validate(shape, roundtrip), true);
     });
   });
-  describe('splitU64', () => {
-    it('validates precise number domain', () => {
-      deepStrictEqual(utils.splitU64(0), { l: 0, h: 0 });
-      deepStrictEqual(utils.splitU64(0x1_0000_0000), { l: 0, h: 1 });
-      deepStrictEqual(utils.splitU64(Number.MAX_SAFE_INTEGER), { l: -1, h: 0x1fffff });
-      throws(() => utils.splitU64(-1), /safe integer|u64/i);
-      throws(() => utils.splitU64(1.5), /safe integer|u64/i);
-      throws(() => utils.splitU64(2 ** 64 - 1), /safe integer|u64/i);
-    });
-  });
   describe('Graph', () => {
     describe('Path', () => {
       it('basic', () => {
@@ -145,20 +51,10 @@ describe('Utils', () => {
         deepStrictEqual(utils.Path.stripFlags('1.2.3'), '1.2.3');
         deepStrictEqual(utils.Path.stripFlags('1.2.3w'), '1.2.3');
         deepStrictEqual(utils.Path.addFlags('1.2.3', utils.Path.getFlags(['weak'])), '1.2.3w');
-        deepStrictEqual(utils.Path.encode([1], []), '1');
-        deepStrictEqual(utils.Path.encode([1, 2, 3, 4, 5, 6, 7], []), '1.2.3.4.5.6.7');
-        deepStrictEqual(
-          utils.Path.encode([1, 2, 3], utils.Path.getFlags(['sticky', 'weak'])),
-          '1.2.3ws'
-        );
-        deepStrictEqual(
-          utils.Path.encode([1, 2, 3], utils.Path.getFlags(['weak', 'sticky'])),
-          '1.2.3ws'
-        );
+        deepStrictEqual(utils.Path.encode([1], 0), '1');
+        deepStrictEqual(utils.Path.encode([1, 2, 3, 4, 5, 6, 7], 0), '1.2.3.4.5.6.7');
         // merge
         deepStrictEqual(utils.Path.merge('1.2.3w', '1.2.3'), new Set(['1.2.3']));
-        deepStrictEqual(utils.Path.merge('1.2.3s', '1.2.3'), new Set(['1.2.3s']));
-        deepStrictEqual(utils.Path.merge('1.2.3w', '1.2.3s'), new Set(['1.2.3s']));
         deepStrictEqual(utils.Path.merge('1.2.3w', '1.2.3w'), new Set(['1.2.3w']));
         deepStrictEqual(
           utils.Path.merge('1.2.3.4', '1.2.3', '1.2.3w'),

@@ -196,9 +196,7 @@ export type CompilerOpts = Flags & {
   lowerU64?: boolean;
   lowerSIMD?: boolean;
   lowerSmallInt?: boolean;
-  rawWasmInstr?: boolean;
   optimize?: boolean;
-  opt_i32xi32?: boolean;
   optExtMul?: boolean;
   patternMemoryEndianess?: boolean;
   lowerU64Arg?: boolean;
@@ -218,8 +216,6 @@ export type CompilerOpts = Flags & {
   wasmAsHex?: boolean; // Use hex template literal instead of base64+atob for embedded wasm
   // JS only (emitter)
   jsOpsPerFn?: number;
-  jsArgPerFn?: number;
-  jsOutPerFn?: number;
   jsStateArray?: boolean;
   jsOutObject?: boolean;
 
@@ -231,24 +227,6 @@ export type CompilerOpts = Flags & {
   threadLimit?: number;
   customWorkerCode?: string;
   customWorkerCodeInit?: string;
-  // Analysis hook for finding repeated final-op sequences across generated modules.
-  opNgrams?: OpNgramReport;
-  opNgramLabel?: string;
-  opNgramExamples?: number;
-};
-export type OpNgramHit = {
-  id: string;
-  module: string;
-  label: string;
-  name: string;
-  at: number;
-  context: string[];
-};
-export type OpNgramReport = {
-  ops: Record<string, number>;
-  ngrams: Record<string, number>;
-  functions: { module: string; label: string; name: string; ops: number }[];
-  examples?: Record<string, OpNgramHit[]>;
 };
 /** Lowered backend inputs produced from a high-level module. */
 export type LoweredModule = {
@@ -274,7 +252,6 @@ const DefaultOptsJS: CompilerOpts = {
   lowerU64: true,
   lowerSIMD: true,
   patternMemoryEndianess: true,
-  opt_i32xi32: true,
 };
 
 const DefaultOptsWASM: CompilerOpts = {
@@ -1256,7 +1233,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     const canInline =
       !n.opts.isMut &&
       !parentNode.outputs.includes(idx) &&
-      !isOp(n, 'load', 'addCarry', 'carry', 'store') &&
+      !isOp(n, 'load', 'store') &&
       !isUsedByLoop[idx];
     const singleUser = ownerCnt === 1 && canInline && singleUserArgs[idx] <= 1;
 
@@ -1272,7 +1249,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         maxAlign = utils.wasmAlign(n.opts.zeroLoad / 8);
       if (types.SIMDType.has(n.type) && n.opts.splatLoad)
         maxAlign = utils.wasmAlign(n.opts.splatLoad / 8);
-      if (n.opts.use32x2) maxAlign = 3;
       const isAtomic = n.op.startsWith('atomic');
       let align = n.opts.align || 0;
       {
@@ -1308,7 +1284,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         'trunc',
         'nearest',
         'isNaN',
-        'isNegZero',
         'rotr',
         'rotl',
         'shr',
@@ -1405,10 +1380,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       )
     ) {
       for (let i = 1; i < argIdxs.length; i++) ops.push({ TAG });
-    }
-    // TMP
-    else if (isOp(n, 'addCarry', 'carry')) ops.push({ TAG });
-    else if (isOp(n, 'select')) ops.push({ TAG: 'select' });
+    } else if (isOp(n, 'select')) ops.push({ TAG: 'select' });
     else if (isOp(n, 'load', 'store')) {
       const data = getMemArg(n);
       const isVec = types.SIMDType.has(n.type);
@@ -1439,8 +1411,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           else if (isVec && n.opts.zeroLoad === 32) tag = 'v128.load32_zero';
           else if (isVec && n.opts.zeroLoad === 64) tag = 'v128.load64_zero';
           else if (isVec && n.opts.splatLoad) tag = `v128.load${n.opts.splatLoad}_splat`;
-          else if (n.type.startsWith('i') && n.opts.use32x2) tag = 'v128.load32x2_s';
-          else if (n.type.startsWith('u') && n.opts.use32x2) tag = 'v128.load32x2_u';
           else if (n.opts.size !== undefined)
             throw new Error(`unknown size load: ${n.opts.size} (${n.type})`);
           ops.push({ TAG: tag, data: data });
@@ -2218,37 +2188,6 @@ const peepholeInstrs = (ops: any[]) => {
   }
   return res;
 };
-const recordOpNgrams = (mod: string, fns: any[], opts: CompilerOpts, report: OpNgramReport) => {
-  const label = opts.opNgramLabel || mod;
-  const limit = opts.opNgramExamples || 0;
-  const bump = (obj: Record<string, number>, key: string) => (obj[key] = (obj[key] || 0) + 1);
-  const dataLabel = (data: any): string => {
-    if (typeof data === 'number') return Object.is(data, -0) ? '-0' : `${data}`;
-    if (data instanceof Uint8Array) return `[${Array.from(data).join(',')}]`;
-    if (Array.isArray(data)) return `[${data.map(dataLabel).join(',')}]`;
-    return `${data}`;
-  };
-  // Arithmetic peepholes depend on the immediate value, not just the const opcode.
-  const opLabel = (op: any) =>
-    op.TAG.endsWith('.const') ? `${op.TAG}(${dataLabel(op.data)})` : op.TAG;
-  for (const fn of fns) {
-    if (!Array.isArray(fn.instructions)) continue;
-    const tags = fn.instructions.map(opLabel);
-    const site = { module: mod, label, name: fn.name };
-    report.functions.push({ ...site, ops: tags.length });
-    for (const tag of tags) bump(report.ops, tag);
-    for (let n = 2; n <= 4; n++)
-      for (let i = 0; i <= tags.length - n; i++) {
-        const key = tags.slice(i, i + n).join(' ');
-        bump(report.ngrams, key);
-        if (!report.examples || !limit) continue;
-        const examples = report.examples[key] || (report.examples[key] = []);
-        if (examples.length >= limit) continue;
-        const context = tags.slice(Math.max(0, i - 2), i + n + 2);
-        examples.push({ id: `${label}:${site.name}@${i}`, ...site, at: i, context });
-      }
-  }
-};
 /**
  * Validates that function has valid memory structure
  */
@@ -2452,9 +2391,6 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
   // Always sort functions, so there are minimal changes in generated code
   for (const fn of fns) reuseLocals(fn, !!opts.lowerWasm);
   fns.sort((a, b) => a.name.localeCompare(b.name));
-  // Read once because CompilerOpts may be supplied through a getter or Proxy.
-  const opNgrams = opts.opNgrams;
-  if (opNgrams) recordOpNgrams(mod.name, fns, opts, opNgrams);
   const wasmMod = {
     name: mod.name,
     memory: {
@@ -2520,6 +2456,7 @@ export function toJs(m: Module, opts: CompilerOpts = {}): ReturnType<typeof js.w
   if (!P.utils.isPlainObject(opts))
     throw new TypeError(`"opts" expected object, got type=${typeof opts}`);
   opts = { ...DefaultOpts, ...DefaultOptsJS, ...opts };
+  if (opts.useThreads) throw new Error('useThreads is not supported by toJs');
   const { wasmMod, memory, importEmbed } = toMod(m, opts);
   // console.dir(wasmMod.functions, { depth: null, maxArrayLength: null });
   const code = js.createJS(wasmMod, importEmbed, opts);

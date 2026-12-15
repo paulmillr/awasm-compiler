@@ -83,18 +83,21 @@ describe('Memory view bounds', () => {
             dst.set(f.types.u32.const(42));
           });
         })
-        .fn('atomic', ['u32'], 'u32', (f, i) => f.memory.buf[i].atomics.load())
         .fn('wide', ['u32'], 'u32', (f, i) => f.memory.buf.as8()[i].read('u32'))
         .fn('row', ['u32', 'u32'], 'u32', (f, i, stride) =>
           f.memory.buf.reshape(i, stride)[i][0].get()
         );
+      if (compile === toWasm)
+        mod.fn('atomic', ['u32'], 'u32', (f, i) => f.memory.buf[i].atomics.load());
       deepStrictEqual(compile(mod), compile(mod, { checkBounds: false }));
       const out = exec(compile(mod, { checkBounds: true }));
       out.store(3, 1);
       deepStrictEqual(out.read(3), 42);
       deepStrictEqual(out.wide(12), 42);
-      deepStrictEqual(out.atomic(3), 42);
-      throws(() => out.atomic(4), error);
+      if (compile === toWasm) {
+        deepStrictEqual(out.atomic(3), 42);
+        throws(() => out.atomic(4), error);
+      }
       deepStrictEqual(out.row(1, 3), 42);
       throws(() => out.row(2, 0x20000000), error);
       throws(() => out.wide(13), error);

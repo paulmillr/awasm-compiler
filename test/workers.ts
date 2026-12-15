@@ -3,7 +3,6 @@ import { buildPool } from '../src/workers.ts';
 
 const POOL = buildPool();
 export const modWasm = (env) => js.exec(POOL.wasm, env);
-export const modJs = (env) => js.exec(POOL.js, env);
 
 /*
 Temporarily vendored 'workers pool' from runtime version

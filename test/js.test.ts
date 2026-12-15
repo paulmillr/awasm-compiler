@@ -1,5 +1,5 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
-import { deepStrictEqual } from 'node:assert';
+import { deepStrictEqual, throws } from 'node:assert';
 import * as js from '../src/js.ts';
 import * as wasm from '../src/wasm.ts';
 import { Module, array, scalar } from '../src/module.ts';
@@ -255,48 +255,6 @@ return { ..._exports, memory, segments };`
     out.segments.data_chunks[0][0] = 7;
     deepStrictEqual(out.segments.data_chunks[0][0], 7);
   });
-  it('dead local.set keeps atomic side effects', () => {
-    const raw = js.createJS(
-      {
-        memory: { size: 1024, shared: true, export: true },
-        functions: [
-          {
-            name: 'main',
-            export: true,
-            inputs: [],
-            outputs: [],
-            locals: [{ type: 'i32', count: 1 }],
-            instructions: [
-              { TAG: 'i32.const', data: 0n },
-              { TAG: 'i32.const', data: 1n },
-              { TAG: 'i32.atomic.add', data: { align: 2, offset: 0 } },
-              { TAG: 'local.set', data: 0n },
-              { TAG: 'end' },
-            ],
-          },
-        ],
-      } as any,
-      {}
-    );
-    deepStrictEqual(
-      raw,
-      `
-const __buf = new SharedArrayBuffer(1024);
-if (!(__buf instanceof SharedArrayBuffer)) throw new Error('wrong buffer');
-
-const memory_i32 = new Int32Array(__buf);
-
-
-
-function main() {
-    
-    (Atomics.add(memory_i32, 0, (1|0))|0);
-return ;
-}
-const instance = { exports: {main, memory: { buffer: __buf }}};
-`
-    );
-  });
   it('materializes direct memory-load operands before composing expressions', () => {
     const mod = {
       memory: { size: 1024, export: true },
@@ -367,18 +325,12 @@ const instance = { exports: {main, memory: { buffer: __buf }}};
         const { f64, u32 } = f.types;
         return u32.and(f64.toN('u32', x), u32.const(0xff));
       })
-      .fn('atomicPrec', ['u32'], 'u32', (f, v) => {
-        const { u32 } = f.types;
-        const prev = f.memory.cell.atomics.add(v);
-        return u32.and(prev, u32.const(0xff));
-      })
       .fn('f64Rem', ['f64', 'f64'], 'f64', (f, a, b) => f.types.f64.rem(a, b))
       .fn('f32Rem', ['f32', 'f32'], 'f32', (f, a, b) => f.types.f32.rem(a, b));
 
-    const opts = { shared: true, useThreads: true };
-    const wasmInst = js.exec(toWasm(m, opts));
-    const jsInst = js.exec(toJs(m, opts));
-    const jsObjInst = js.exec(toJs(m, { ...opts, jsOutObject: true }));
+    const wasmInst = js.exec(toWasm(m));
+    const jsInst = js.exec(toJs(m));
+    const jsObjInst = js.exec(toJs(m, { jsOutObject: true }));
 
     deepStrictEqual(jsInst.negMin(-0x80000000), wasmInst.negMin(-0x80000000));
     deepStrictEqual(jsInst.negMin(-0x80000000), -0x80000000);
@@ -390,11 +342,19 @@ const instance = { exports: {main, memory: { buffer: __buf }}};
     deepStrictEqual(jsInst.usePair(42), wasmInst.usePair(42));
     deepStrictEqual(jsObjInst.usePair(42), wasmInst.usePair(42));
 
-    // Atomic precedence: cell starts at 0x105 -> add(1) returns 0x105, & 0xff === 5
-    new Uint32Array(wasmInst.memory.buffer)[0] = 0x105;
-    new Uint32Array(jsInst.memory.buffer)[0] = 0x105;
-    deepStrictEqual(jsInst.atomicPrec(1), wasmInst.atomicPrec(1));
-    deepStrictEqual(jsInst.atomicPrec(1), 6);
+    // Wasm atomic precedence: cell starts at 0x105 -> add(1) returns 0x105, & 0xff === 5
+    const mAtomic = new Module('atomic_prec')
+      .mem('cell', scalar('u32'))
+      .fn('atomicPrec', ['u32'], 'u32', (f, v) => {
+        const { u32 } = f.types;
+        const prev = f.memory.cell.atomics.add(v);
+        return u32.and(prev, u32.const(0xff));
+      });
+    const wasmAtomic = js.exec(toWasm(mAtomic, { shared: true, useThreads: true }));
+    new Uint32Array(wasmAtomic.memory.buffer)[0] = 0x105;
+    deepStrictEqual(wasmAtomic.atomicPrec(1), 5);
+    deepStrictEqual(wasmAtomic.atomicPrec(1), 6);
+    throws(() => toJs(mAtomic, { shared: true, useThreads: true }), /useThreads is not supported/);
 
     // Float rem with Infinity divisor
     deepStrictEqual(jsInst.f64Rem(5.5, Infinity), 5.5);

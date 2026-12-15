@@ -7,35 +7,23 @@ import { wasmMemoryOpts, type WasmModule } from './wasm.ts';
 import { initWorkers } from './workers.ts';
 
 class Stack extends Array<string> {
-  lastSide = false;
   lastMem = false;
-  side: boolean[] = [];
   mem: boolean[] = [];
-  pushSide(value: string) {
-    this.side.push(true);
-    this.mem.push(false);
-    return super.push(value);
-  }
   pushMem(value: string) {
-    this.side.push(false);
     this.mem.push(true);
     return super.push(value);
   }
   override push(...items: string[]) {
-    this.side.push(...items.map(() => false));
     this.mem.push(...items.map(() => false));
     return super.push(...items);
   }
   override pop() {
-    this.lastSide = this.side.pop() || false;
     this.lastMem = this.mem.pop() || false;
     return super.pop();
   }
   clear() {
     this.length = 0;
-    this.side.length = 0;
     this.mem.length = 0;
-    this.lastSide = false;
     this.lastMem = false;
   }
 }
@@ -278,8 +266,6 @@ function processInstructions(
   isLE: boolean,
   materialize?: (value: string) => string
 ): string | undefined {
-  // byteSize -> shift
-  const SH = (bs: 1 | 2 | 4 | 8) => (bs === 1 ? 0 : bs === 2 ? 1 : bs === 4 ? 2 : 3);
   const ADD = (left: string, right: string) => {
     const l = isNumber(left);
     const r = isNumber(right);
@@ -371,24 +357,6 @@ function processInstructions(
     }
     return IDX_BYTE(OFF(addr, offset), shift);
   };
-  const ATOMIC_THROW = `(()=>{throw new Error('unaligned atomic access')})()`;
-  const ATOMIC = (addr: string, offset: number, bs: 1 | 2 | 4, expr: (idx: string) => string) => {
-    const byte = OFF(addr, offset);
-    const shift = SH(bs);
-    if (bs === 1) return `(${expr(IDX_BYTE(byte, shift))})`;
-    const mask = bs - 1;
-    if (isNumber(byte)) return +byte & mask ? ATOMIC_THROW : `(${expr(IDX_BYTE(byte, shift))})`;
-    // Plain Error is intentional: unaligned atomics mean the fixed JS memory model is corrupt.
-    return `((__addr)=>((__addr & ${mask}) ? ${ATOMIC_THROW} : (${expr(
-      `__addr >>> ${shift}`
-    )})))(${byte})`;
-  };
-  const ATOMIC_STMT = (
-    addr: string,
-    offset: number,
-    bs: 1 | 2 | 4,
-    expr: (idx: string) => string
-  ) => `${ATOMIC(addr, offset, bs, expr)};`;
   if (['i32.const', 'f32.const', 'f64.const'].includes(instr.TAG)) stack.push(`${instr.data}`);
   else if (reducedBinary.has(instr.TAG)) BINARY(true);
   else if (instr.TAG === 'f32.copysign') {
@@ -575,13 +543,6 @@ function processInstructions(
     const b = stack.pop();
     const a = stack.pop();
     stack.push(`(${TERN(cond)} ? ${TERN(a!)} : ${TERN(b!)})`);
-  } else if (instr.TAG === 'i32.addCarry') {
-    const args = [];
-    while (stack.length) args.push(stack.pop());
-    stack.push(args.map((i) => `(${i} >>> 0)`).join(' + '));
-  } else if (instr.TAG === 'i32.carry') {
-    const val = stack.pop();
-    stack.push(`((${val} / 4294967296) | 0)`);
   } else if (instr.TAG === 'i32.high_big') {
     stack.push(`(Number((BigInt(${stack.pop()}) >> BigInt(32)) & BigInt(0xffffffff)) | 0)`);
   } else if (instr.TAG === 'i32.low_big') {
@@ -727,221 +688,9 @@ function processInstructions(
     return `memory.copyWithin(${dstPos}, ${srcPos}, ${ADD(srcPos, len)});`;
     // lines.push(`memory.subarray(${dstPos}).set(memory.subarray(${srcPos}, ${ADD(srcPos, len)}));`);
   } else if (instr.TAG === 'drop') {
-    const value = stack.pop();
-    if (value && stack.lastSide)
-      // Dead local/drop must still evaluate side-effectful expressions such as Atomics RMW ops.
-      return `${value};`;
-  } else if (instr.TAG === 'atomic.notify') {
-    const count = stack.pop()!;
-    const addr = stack.pop()!;
-    const offset = instr.data.offset;
-    stack.pushSide(
-      ATOMIC(addr, offset, 4, (idx) => `Atomics.notify(memory_i32, ${idx}, ${count}|0)`)
-    );
-  } else if (instr.TAG === 'atomic.fence') {
-    // JS Atomics are seq-cst; fence is a no-op here.
-    return `/* atomic.fence (seq-cst) */`;
-  } else if (instr.TAG.startsWith('i32.atomic')) {
-    // ---- wait (returns 0|1|2 like wasm) ----
-    if (instr.TAG === 'i32.atomic.wait') {
-      const timeoutHi = stack.pop()!;
-      const timeoutLo = stack.pop()!;
-      const expected = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      // negative if sign bit of hi is set; omit timeout (infinite) in that case
-      const res = (idx: string) =>
-        `(((${timeoutHi}|0) < 0) ? ` +
-        // infinite wait: no timeout parameter
-        `Atomics.wait(memory_i32, ${idx}, (${expected}|0)) : ` +
-        // finite wait: ceil( (hi*2^32 + (lo>>>0)) / 1e6 )  -> clamp <=0 to 0
-        `(m=>Atomics.wait(memory_i32, ${idx}, (${expected}|0), (m<=0?0:m)))` +
-        `(Math.ceil((${timeoutHi} * 4294967296 + (${timeoutLo}>>>0)) / 1_000_000))` +
-        `)`;
-
-      // map 'ok'|'not-equal'|'timed-out' to 0/1/2 like Wasm
-      stack.pushSide(
-        ATOMIC(addr, offset, 4, (idx) => `({ok:0,'not-equal':1,'timed-out':2}[${res(idx)}])`)
-      );
-    }
-    // ---- loads (push) ----
-    else if (instr.TAG === 'i32.atomic.load') {
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 4, (idx) => `Atomics.load(memory_i32, ${idx})|0`));
-    } else if (instr.TAG === 'i32.atomic.load8_u') {
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      // 8-bit atomics use the existing Uint8Array view emitted as `memory`.
-      stack.pushSide(ATOMIC(addr, offset, 1, (idx) => `Atomics.load(memory, ${idx})|0`));
-    } else if (instr.TAG === 'i32.atomic.load16_u') {
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 2, (idx) => `Atomics.load(memory_u16, ${idx})|0`));
-    }
-    // ---- stores (return statement) ----
-    else if (instr.TAG === 'i32.atomic.store') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      return ATOMIC_STMT(addr, offset, 4, (idx) => `Atomics.store(memory_i32, ${idx}, (${val}|0))`);
-    } else if (instr.TAG === 'i32.atomic.store8') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      return ATOMIC_STMT(addr, offset, 1, (idx) => `Atomics.store(memory, ${idx}, ${val})`);
-    } else if (instr.TAG === 'i32.atomic.store16') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      return ATOMIC_STMT(addr, offset, 2, (idx) => `Atomics.store(memory_u16, ${idx}, ${val})`);
-    }
-
-    // ---- RMW (push previous value, wasm semantics) ----
-    else if (instr.TAG === 'i32.atomic.add') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 4, (idx) => `Atomics.add(memory_i32, ${idx}, (${val}|0))|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.add8_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 1, (idx) => `Atomics.add(memory,  ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.add16_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 2, (idx) => `Atomics.add(memory_u16, ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.sub') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 4, (idx) => `Atomics.sub(memory_i32, ${idx}, (${val}|0))|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.sub8_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 1, (idx) => `Atomics.sub(memory,  ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.sub16_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 2, (idx) => `Atomics.sub(memory_u16, ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.and') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 4, (idx) => `Atomics.and(memory_i32, ${idx}, (${val}|0))|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.and8_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 1, (idx) => `Atomics.and(memory,  ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.and16_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 2, (idx) => `Atomics.and(memory_u16, ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.or') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 4, (idx) => `Atomics.or(memory_i32, ${idx}, (${val}|0))|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.or8_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 1, (idx) => `Atomics.or(memory,  ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.or16_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 2, (idx) => `Atomics.or(memory_u16, ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.xor') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 4, (idx) => `Atomics.xor(memory_i32, ${idx}, (${val}|0))|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.xor8_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 1, (idx) => `Atomics.xor(memory,  ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.xor16_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(ATOMIC(addr, offset, 2, (idx) => `Atomics.xor(memory_u16, ${idx}, ${val})|0`));
-    } else if (instr.TAG === 'i32.atomic.xchg') {
-      const val = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 4, (idx) => `Atomics.exchange(memory_i32, ${idx}, (${val}|0))|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.xchg8_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 1, (idx) => `Atomics.exchange(memory,  ${idx}, ${val})|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.xchg16_u') {
-      const val = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 2, (idx) => `Atomics.exchange(memory_u16, ${idx}, ${val})|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.cmpxchg') {
-      const replacement = stack.pop()!;
-      const expected = stack.pop()!;
-      const addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(
-          addr,
-          offset,
-          4,
-          (idx) =>
-            `Atomics.compareExchange(memory_i32, ${idx}, (${expected}|0), (${replacement}|0))|0`
-        )
-      );
-    } else if (instr.TAG === 'i32.atomic.cmpxchg8_u') {
-      const r = stack.pop()!,
-        e = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(addr, offset, 1, (idx) => `Atomics.compareExchange(memory,  ${idx}, ${e}, ${r})|0`)
-      );
-    } else if (instr.TAG === 'i32.atomic.cmpxchg16_u') {
-      const r = stack.pop()!,
-        e = stack.pop()!,
-        addr = stack.pop()!;
-      const offset = instr.data.offset;
-      stack.pushSide(
-        ATOMIC(
-          addr,
-          offset,
-          2,
-          (idx) => `Atomics.compareExchange(memory_u16, ${idx}, ${e}, ${r})|0`
-        )
-      );
-    } else {
-      throw new Error('unknown instruction: ' + instr.TAG);
-    }
+    stack.pop();
+  } else if (instr.TAG.includes('atomic')) {
+    throw new Error('atomics are not supported in JS backend: ' + instr.TAG);
   } else {
     throw new Error('unkown instr: ' + instr.TAG);
   }
@@ -1208,8 +957,7 @@ function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true, sta
       const id = Number(i.data);
       const value = stackPop(pos);
       if (isDeadVar(id)) {
-        if (stack.lastSide) stack.pushSide(value);
-        else stack.push(value);
+        stack.push(value);
         continue;
       }
       // local.set(); push(local.get)
@@ -1219,8 +967,6 @@ function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true, sta
       const id = Number(i.data);
       const value = stackPop(pos);
       if (isDeadVar(id)) {
-        // Keep side-effectful RHS evaluation (for example Atomics RMW ops) even when the local is dead.
-        if (stack.lastSide) flushStack(`${value};`, undefined, undefined, true);
         flushPending();
         continue;
       }
@@ -1713,13 +1459,14 @@ export function createJS(
   if (!P.utils.isPlainObject(opts))
     throw new TypeError(`"opts" expected object, got type=${typeof opts}`);
   const modMemory = mod.memory || { size: 0 };
-  const bufType = `${modMemory.shared ? 'Shared' : ''}ArrayBuffer`;
+  if (opts.useThreads || modMemory.shared)
+    throw new Error('shared/threaded memory is not supported by createJS');
   // JS output consumes compiler-normalized instructions, not arbitrary
   // raw Wasm control opcodes.
   // Keep this path free of the WebAssembly namespace; it is the wasm-less fallback target.
   // Compiler JS should reach here with i64/u64 lowered to i32/u32 parts.
   // BigInt paths are too slow.
-  const createBuf = `new ${bufType}(${modMemory.size})`;
+  const createBuf = `new ArrayBuffer(${modMemory.size})`;
   const ident = /^[A-Za-z_$][0-9A-Za-z_$]*$/;
   const reservedFnNames = new Set(
     `arguments await break case catch class const continue debugger default delete do else enum eval
@@ -1787,7 +1534,7 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
   // JS fallback/worker-pool paths may not have a WebAssembly.Memory object, so
   // imported JS memory intentionally accepts any memory-like object with a buffer.
   out += `const __buf = ${modMemory.import ? `env && env._memory ? env._memory.buffer : ${createBuf}` : createBuf};\n`;
-  out += `if (!(__buf instanceof ${bufType})) throw new Error('wrong buffer');\n`;
+  out += `if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');\n`;
   // Internal stuff
   out += '\n';
   if (need('memory') || needFill || data.length) out += `const memory = new Uint8Array(__buf);\n`;
@@ -1841,16 +1588,6 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
   for (const fn of mod.functions) if (fn.export) exportMap[fn.name] = jsFnNames[fn.name];
   if (modMemory.export) exportMap.memory = `{ buffer: __buf }`;
   out += `const instance = { exports: ${genObject(exportMap)}};\n`;
-  if (opts.useThreads) {
-    out = `const codeFn = ()=>{
-    ${out}
-    return instance;
-}
-${initWorkers('js', importEmbed, opts)}
-const instance = codeFn();
-const code = codeFn.toString();
-`;
-  }
   return out;
 }
 
@@ -1895,7 +1632,7 @@ ${hexLiteral(code)}
 )`
     : `Uint8Array.from(atob('${base64.encode(code)}'), char => char.charCodeAt(0))`;
   return `
-${initWorkers('wasm', importEmbed, opts)};
+${initWorkers(importEmbed, opts)};
 if (!_imports.env._memory) _imports.env._memory = ${wasmMem(mod)};
 const code = ${codeExpr};
 const module = new WebAssembly.Module(code);
