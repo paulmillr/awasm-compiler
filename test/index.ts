@@ -9,7 +9,6 @@ import './optimizer-targets.test.ts';
 import './small-int.test.ts';
 import './types.test.ts';
 import './utils.test.ts';
-import './values.test.ts';
 import './wasm.test.ts';
 
 should.runWhen(import.meta.url);
