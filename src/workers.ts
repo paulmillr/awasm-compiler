@@ -324,25 +324,46 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
               const maxPool = u32.min(W, limit);
               const workerPool = u32.min(onlineCnt, limit);
 
-              // SIMD-aware scheduling: when full SIMD groups can saturate at least half the
-              // logical thread pool, cap participants to whole SIMD groups and quantize units.
-              // For 2-lane SIMD (u64x2) during split offload with groups >= maxPool, cap workers
-              // to simdGroups/2 so dynamic tile stealing stays active across physical/P-cores.
+              const halfPool = u32.max(u32.const(1), u32.shr(maxPool, 1));
+              const spinCap = u32.select(offloadMain, halfPool, u32.add(halfPool, u32.const(1)));
+              // Crossing from <= maxPool/2 workers (adaptive spin ON, physical cores) to > maxPool/2
+              // (spin OFF, futex wake + SMT) only pays off when per-thread work amortizes futex cost.
+              const [effWant0] = f.ifElse(
+                u32.and(
+                  u32.ge(maxPool, u32.const(8)),
+                  u32.ne(perThread, u32.const(0)),
+                  u32.le(perThread, u32.const(256)),
+                  u32.gt(wantThreads, spinCap)
+                ),
+                [wantThreads],
+                (_w) => {
+                  const total64 = u64.mul(u64.fromN('u32', len), u64.fromN('u32', perBatch));
+                  const heavyPt64 = u64.shl(u64.fromN('u32', perThread), 2);
+                  const heavyW = u64.toN('u32', u64.div(total64, heavyPt64));
+                  return [u32.max(spinCap, u32.min(wantThreads, heavyW))];
+                }
+              );
+
+              // SIMD-aware scheduling: use whole SIMD groups when full groups saturate at least
+              // half the pool, OR when scalar would need > 1 wave (len > maxPool) and enough
+              // SIMD groups exist (simdGroups * 3 >= maxPool) to beat 2-wave scalar execution.
               const simdGroups = u32.div(len, lanesN);
               const useSimdGroup = u32.and(
                 simdAlign,
                 u32.ne(simdGroups, u32.const(0)),
-                u32.ge(u32.shl(simdGroups, 1), maxPool)
-              );
-              const simdCap = u32.select(
-                u32.and(offloadMain, u32.eq(lanesN, u32.const(2)), u32.ge(simdGroups, maxPool)),
-                u32.max(u32.const(1), u32.shr(simdGroups, 1)),
-                simdGroups
+                u32.or(
+                  u32.ge(u32.shl(simdGroups, 1), maxPool),
+                  u32.and(
+                    u32.ge(simdGroups, u32.const(2)),
+                    u32.gt(len, maxPool),
+                    u32.ge(u32.mul(simdGroups, u32.const(3)), maxPool)
+                  )
+                )
               );
               const effWant = u32.select(
                 useSimdGroup,
-                u32.max(u32.const(1), u32.min(wantThreads, simdCap)),
-                wantThreads
+                u32.max(u32.const(1), u32.min(effWant0, simdGroups)),
+                effWant0
               );
               const unitSize = u32.select(useSimdGroup, lanesN, u32.const(1));
 
@@ -363,9 +384,13 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                   const end = u32.add(pos, len);
                   const curGen = u32.add(ctrl[CTRL_GEN].get(), u32.const(1));
                   const totalUnits = ceilDiv(len, unitSize);
-                  // Use dynamic tile work-stealing only when enough units exist to balance
-                  // without losing lane-aligned cache affinity.
-                  const useSteal = u32.ge(totalUnits, u32.shl(participants, 1));
+                  // Use dynamic tile work-stealing when >= 2 units per participant exist, OR
+                  // during offload when totalUnits > participants so main in _worker_join and
+                  // faster cores absorb overflow units instead of statically giving 1 worker 2x.
+                  const useSteal = u32.or(
+                    u32.ge(totalUnits, u32.shl(participants, 1)),
+                    u32.and(offloadMain, u32.gt(totalUnits, participants))
+                  );
 
                   ctrl[CTRL_FNID].set(fnId);
                   ctrl[CTRL_END].set(end);
@@ -854,7 +879,7 @@ if (msg.data.type==='install') {
     if (registry[k]) throw new Error('worker('+workerId+') module '+k+' already installed');
     const {code, memory} = msg.data.registry[k];
     const getInstanceJS = (code, _imports)=>(new Function('_imports', "return ("+code+")(_imports)"))(_imports);
-    const getInstanceWASM = (code, _imports)=>new WebAssembly.Instance(new WebAssembly.Module(code), _imports);
+    const getInstanceWASM = (code, _imports)=>new WebAssembly.Instance(code instanceof WebAssembly.Module ? code : new WebAssembly.Module(code), _imports);
     registry[k] = (typeof code==='string' ? getInstanceJS : getInstanceWASM)(code, {env: {..._imports.env, _memory: memory}});
     const r1 = instance.exports.workerInstalled(workerId, +k);
   }
@@ -909,7 +934,7 @@ export function initWorkers(
   if (!opts.useThreads) return '';
   let modInit = `const getInstance = (code, _imports)=>`;
   if (platform === 'wasm')
-    modInit += `new WebAssembly.Instance(new WebAssembly.Module(code), _imports);`;
+    modInit += `new WebAssembly.Instance(code instanceof WebAssembly.Module ? code : new WebAssembly.Module(code), _imports);`;
   else modInit += `(new Function('_imports', "return ("+code+")(_imports)"))(_imports);`;
 
   const workerSrc = `(self)=>{
@@ -969,7 +994,7 @@ _imports.env._worker_onlineBridge = ()=>{
 
 function initWorkers(limit = 32) {
   if (pool) {
-    _poolId = pool.install(code, instance.exports.memory);
+    _poolId = pool.install(${platform === 'wasm' ? 'module' : 'code'}, instance.exports.memory);
     return _poolId;
   }
   (async ()=>{
@@ -1015,7 +1040,7 @@ function initWorkers(limit = 32) {
         const w = initWorker && initWorker();
         if (!w) break;
         const id = workers.push(w);
-        w.postMessage({ type: 'init', id, memory: instance.exports.memory, code });
+        w.postMessage({ type: 'init', id, memory: instance.exports.memory, code: ${platform === 'wasm' ? 'module' : 'code'} });
         if (_imports.env && _imports.env.onWorkerInstall) _imports.env.onWorkerInstall(w, id);
         if (typeof w.unref === 'function') w.unref();
       }
