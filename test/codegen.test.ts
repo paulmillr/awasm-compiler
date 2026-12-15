@@ -10497,6 +10497,54 @@ describe('Review regressions', () => {
       inst.work(0, 2, 0x8000_0000);
       deepStrictEqual([readChunk(0), readChunk(1)], [3, 2]);
     }
+
+    // 6. Atomics at offsets >= 2^31 (Node 22 V8 Liftoff miscompiled atomic store/and/or/xor with >= 2 GiB offsets)
+    const highAtomicMod = new Module('high_atomic')
+      .mem('spacer', array('u32', {}, 0x2000_0100)) // 2 GiB + 1 KiB
+      .mem('ctrl', struct({ a: 'u32', arr: array('u32', {}, 4), big: 'u64' }))
+      .fn('testStatic', ['u32'], 'u32', (f, v) => {
+        const { u32, u64 } = f.types;
+        const { a, big } = f.memory.ctrl;
+        a.atomics.store(v);
+        a.atomics.or(u32.const(0x10));
+        a.atomics.and(u32.const(0xfffffffe));
+        a.atomics.xor(u32.const(0x04));
+        big.atomics.store(u64.const(0x11223344_55667788n));
+        big.atomics.or(u64.const(0x00000000_00000001n));
+        return a.atomics.load();
+      })
+      .fn('testDyn', ['u32', 'u32'], 'u32', (f, idx, v) => {
+        const { u32 } = f.types;
+        const cell = f.memory.ctrl.arr[idx];
+        cell.atomics.store(v);
+        cell.atomics.or(u32.const(0x20));
+        return cell.atomics.load();
+      })
+      .fn('readBigLow', [], 'u32', (f) => {
+        return f.types.u64.toN('u32', f.memory.ctrl.big.atomics.load());
+      });
+    const highWasm = exec(toWasm(highAtomicMod, { shared: true }));
+    deepStrictEqual(highWasm.segments.ctrl.byteOffset >= 0x8000_0000, true);
+    const expectedStatic = (((0x12345679 | 0x10) & 0xfffffffe) ^ 0x04) >>> 0;
+    deepStrictEqual(highWasm.testStatic(0x12345679) >>> 0, expectedStatic);
+    deepStrictEqual(highWasm.testDyn(2, 0x00000003) >>> 0, 0x23);
+    deepStrictEqual(highWasm.readBigLow() >>> 0, 0x55667789);
+    // Ensure low memory in spacer was not corrupted by misaddressed atomic ops
+    deepStrictEqual(highWasm.memory.subarray(0, 64), new Uint8Array(64));
+
+    // Threaded module >= 2 GiB must place `_worker` at offset 0 so worker atomics stay < 2 GiB
+    const highThreadMod = new Module('high_thread')
+      .mem('spacer', array('u32', {}, 0x2000_0100))
+      .batchMem('out', array('u32', {}, 1))
+      .batchFn('work', { lanes: 1 }, [], (f, lanes, pos) => {
+        const T = f.getType('u32', lanes);
+        const cell = f.memory.out.lanes(lanes)[pos][0];
+        cell.set(T.add(cell.get(), T.const(1)));
+      });
+    const highThWasm = exec(toWasm(highThreadMod, { shared: true, useThreads: true }), thImports);
+    deepStrictEqual(highThWasm.segments._worker.byteOffset, 0);
+    deepStrictEqual(highThWasm._worker_notify(1, 2), 2);
+    deepStrictEqual(highThWasm.segments.spacer.subarray(0, 64), new Uint8Array(64));
   });
 });
 
