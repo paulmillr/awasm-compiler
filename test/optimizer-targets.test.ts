@@ -7,7 +7,7 @@ import { Module, array, struct } from '../src/module.ts';
 
 // Target tests for optimizer work that needs exact structural assertions.
 describe('Optimizer target tests', () => {
-  const baseOpts = { noRuntime: true, optimize: false, wasmBlockType: true };
+  const baseOpts = { noRuntime: true, optimize: false };
   const compilers = [
     ['js', toJs],
     ['wasm', toWasm],
@@ -49,15 +49,14 @@ describe('Optimizer target tests', () => {
 
   it('block no-op state does not emit JS or Wasm saved-state assignments', () => {
     const mod = blockStateChurn();
-    const opts = { optimize: false, noRuntime: true } as any;
-    const rawOpts = { ...opts, optBlockState: true };
+    const opts = { optimize: false, noRuntime: true };
     const generated = toJs(mod, opts);
     const out = exec(generated);
     deepStrictEqual([out.same(0), out.same(7)], [0, 7]);
-    const wasmFn = toMod(mod, rawOpts).wasmMod.functions.find((fn) => fn.name === 'same');
+    const wasmFn = toMod(mod, opts).wasmMod.functions.find((fn) => fn.name === 'same');
     deepStrictEqual(
       {
-        jsAssignments: generated.raw.match(/s\d+ = v\d+;/g) || [],
+        jsAssignments: generated.raw.match(/v\d+ = v\d+;/g) || [],
         wasmLocals: wasmFn?.locals || [],
         wasmLocalSets: (wasmFn?.instructions || []).filter((i) => i.TAG === 'local.set'),
       },
@@ -67,44 +66,6 @@ describe('Optimizer target tests', () => {
         wasmLocalSets: [],
       }
     );
-  });
-
-  it('block no-op state can keep old saved-state lowering when disabled', () => {
-    const mod = blockStateChurn();
-    const opts = { optimize: false, noRuntime: true, optBlockState: false } as any;
-    const generated = toJs(mod, opts);
-    const out = exec(generated);
-    deepStrictEqual([out.same(0), out.same(7)], [0, 7]);
-    const wasmFn = toMod(mod, opts).wasmMod.functions.find((fn) => fn.name === 'same');
-    deepStrictEqual(
-      {
-        jsAssignments: generated.raw.match(/s\d+ = v\d+;/g) || [],
-        wasmLocals: wasmFn?.locals || [],
-        wasmLocalSets: (wasmFn?.instructions || []).filter((i) => i.TAG === 'local.set'),
-      },
-      {
-        jsAssignments: ['s0 = v0;'],
-        wasmLocals: [{ type: 'i32', count: 1 }],
-        wasmLocalSets: [{ TAG: 'local.set', data: 1n }],
-      }
-    );
-  });
-
-  it('public Wasm defaults keep saved block state while JS keeps passthrough', () => {
-    const opts = { optimize: false, noRuntime: true } as any;
-    const wasmOpts = { ...opts, wasmBlockType: true };
-    const wasm = toWasm(blockStateChurn(), wasmOpts).raw;
-    const wasmSaved = toWasm(blockStateChurn(), { ...wasmOpts, optBlockState: false }).raw;
-    const wasmPassthrough = toWasm(blockStateChurn(), { ...wasmOpts, optBlockState: true }).raw;
-    const js = toJs(blockStateChurn(), opts).raw;
-    const jsSaved = toJs(blockStateChurn(), { ...opts, optBlockState: false }).raw;
-    const jsPassthrough = toJs(blockStateChurn(), { ...opts, optBlockState: true }).raw;
-    // Multi-value Wasm keeps saved-state form by default while JS keeps passthrough.
-    // Explicit options must continue to override both defaults.
-    deepStrictEqual(wasm, wasmSaved);
-    throws(() => deepStrictEqual(wasm, wasmPassthrough));
-    deepStrictEqual(js, jsPassthrough);
-    throws(() => deepStrictEqual(js, jsSaved));
   });
 
   it('ModuleGraph reuses duplicate pure op nodes on creation by default', () => {
@@ -577,14 +538,10 @@ _imports = {..._importsEmbed,..._imports, env: {..._importsEmbed.env, ..._import
 const __buf = new ArrayBuffer(0);
 if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');
 
-
-
-
 function run(v0) {
-    
-    var v1 = ((1 + v0) | 0);
-var v1 = ((v1 + v1) | 0);
-return v1;
+let v1 = 0;
+v1 = ((1 + v0) | 0);
+return ((v1 + v1) | 0);
 }
 const instance = { exports: {run, memory: { buffer: __buf }}};
 

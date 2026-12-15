@@ -203,11 +203,7 @@ export type CompilerOpts = Flags & {
   lowerPattern?: boolean;
   lowerPatternJS?: boolean;
   lowerWasm?: boolean;
-  optBlockState?: boolean; // Block-state passthrough; backend defaults may retain saved state.
   deterministicNaN?: boolean; // Canonicalize NaNs produced by floating-point instructions.
-
-  // wasm low level (both js and wasm)
-  wasmBlockType?: boolean;
 
   freeze?: boolean; // Object.freeze on module stuff
   reuseModule?: boolean; // Cache module at instantiation for re-use
@@ -215,8 +211,6 @@ export type CompilerOpts = Flags & {
   noMaximumLimit?: boolean;
   wasmAsHex?: boolean; // Use hex template literal instead of base64+atob for embedded wasm
   // JS only (emitter)
-  jsOpsPerFn?: number;
-  jsStateArray?: boolean;
   jsOutObject?: boolean;
 
   // batch selectors
@@ -243,8 +237,6 @@ const DefaultOpts: CompilerOpts = {
   optimize: true,
   lowerSmallInt: true,
   lowerPattern: true,
-  optBlockState: true,
-  wasmBlockType: true,
   optExtMul: true,
   deterministicNaN: true,
 };
@@ -257,12 +249,6 @@ const DefaultOptsJS: CompilerOpts = {
 const DefaultOptsWASM: CompilerOpts = {
   lowerWasm: true,
   useSIMD: true,
-  // Void blocks with coalesced mutable state locals and tail-backedge hoisting eliminate
-  // multi-value block/loop push-pop shuttling and extra type signatures.
-  wasmBlockType: false,
-  // Saved block state combines with scalar64 reducer trees into the faster Wasm shape; JS keeps
-  // passthrough through DefaultOpts, and callers can still explicitly select either lowering.
-  optBlockState: false,
   // Flags
   nativeSIMD: true,
   native64bit: true,
@@ -1048,17 +1034,11 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   // TODO: cleanup, very ugly!
   const getRetTypes = (lst: NodeIdx[]) =>
     lst.map((i) => types.normType(types.nodeRetType(fn, fn.byIdx(i))));
-  const passthroughOut: Record<NodeIdx, NodeIdx[]> = {};
   const slotPass: Record<NodeIdx, (NodeIdx | undefined)[]> = {};
   const tailLoopBranch = new Map<NodeIdx, NodeIdx>();
   const loopTailSaved = new Set<NodeIdx>();
   const branchValues = (node: NodeOf<'op'>) =>
     node.op === 'br_if' ? node.args.slice(0, -1) : node.args;
-  const blockStateArg = (idx: NodeIdx, node: NodeOf<'block'>, arg: NodeIdx) => {
-    const state = fn.ops.get(arg);
-    if (isOp(state, 'arg') && state.opts.scope === idx) return node.args[state.opts.pos];
-    return arg;
-  };
   const branchTarget = (idx: NodeIdx, node: NodeOf<'op'> | number) => {
     const depth = typeof node === 'number' ? node : node.opts.depth;
     const parents = fn.ops.getStack(idx).filter((i) => is(i.node, 'loop', 'block'));
@@ -1130,29 +1110,10 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     const list = Array.isArray(instrs) ? instrs : [instrs];
     return list.length === 1 && list[0]?.TAG === 'local.get' && Number(list[0].data) === localId;
   };
-  const sameBlockState = (idx: NodeIdx, node: NodeOf<'block'>, state: NodeIdx[]) => {
-    if (state.length !== node.args.length) return false;
-    for (let i = 0; i < state.length; i++)
-      if (blockStateArg(idx, node, state[i]) !== node.args[i]) return false;
-    return true;
-  };
-  const canPassthroughBlock = (idx: NodeIdx, node: NodeOf<'block'>) => {
-    if (!opts.optBlockState || !node.args.length || !sameBlockState(idx, node, node.outputs))
-      return false;
-    let ok = true;
-    fn.ops.iter((cur, curIdx) => {
-      if (!ok || !isOp(cur, 'br', 'br_if')) return;
-      const target = branchTarget(curIdx, cur);
-      if (target?.idx === idx) ok = sameBlockState(idx, node, branchValues(cur));
-    }, idx);
-    return ok;
-  };
   const processNode = (idx: string) => {
     const getArg = (arg: string, consume: boolean = true) => {
       const n = fn.ops.get(arg) as Node; // const n: utils.TreeNode<Node>
       if (isOp(n, 'nodeOutput')) {
-        const passthrough = passthroughOut[n.args[0]];
-        if (passthrough) return getArg(passthrough[n.opts.pos], consume);
         const sPass = slotPass[n.args[0]]?.[n.opts.pos];
         if (sPass !== undefined) return getArg(sPass, false);
         const outs = callIdx[n.args[0]];
@@ -1160,8 +1121,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         return { TAG: 'local.get', data: BigInt(outs[n.opts.pos]) };
       }
       if (isOp(n, 'arg') && n.opts.scope) {
-        const passthrough = passthroughOut[n.opts.scope];
-        if (passthrough) return getArg(passthrough[n.opts.pos], consume);
         const sPass = slotPass[n.opts.scope]?.[n.opts.pos];
         if (sPass !== undefined) return getArg(sPass, false);
         const outs = callIdx[n.opts.scope];
@@ -1217,8 +1176,8 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     if (isOp(n, 'cast')) return [];
 
     const argIdxs: string[] = n.kind === 'module' ? [] : n.args;
-    // Non-typed branches may discard this eager arg list and re-emit only guarded state saves.
-    const consumeArgs = !(isOp(n, 'br_if', 'br') && !opts.wasmBlockType);
+    // Void-block branches may discard this eager arg list and re-emit only guarded state saves.
+    const consumeArgs = !isOp(n, 'br_if', 'br');
     const argInstrs = argIdxs.map((i) => getArg(i, consumeArgs)); // array of objs OR arrays
     const isAtomicMem =
       n.kind === 'op' &&
@@ -1499,155 +1458,120 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       callIdx[idx] = outIdx;
       isVoid = true;
     } else if (is(n, 'block', 'loop')) {
-      const passthrough = n.kind === 'block' && canPassthroughBlock(idx, n);
-      if (passthrough) {
-        ops.length = 0; // remove unchanged state args pushed before dispatch
-        passthroughOut[idx] = n.args;
-        callIdx[idx] = [];
-        ops.push({ TAG: n.kind, data: 'void', hoist: [] });
-        for (let i = 0; i < n.nodes!.length; i++) {
-          if (!n.nodes![i]) continue;
-          pushOps(processNode(utils.Path._encode([...nPath, i])));
+      const argTypes = getRetTypes(n.args);
+      const branched = branchChanges(idx, n);
+      const outChanged = n.outputs.map((id, i) => !isBlockArg(id, idx, i));
+      const passSlots: (NodeIdx | undefined)[] = n.args.map(() => undefined);
+      const outIdx: number[] = [];
+      const reusedLocals = new Set<number>();
+      for (let i = 0; i < n.args?.length; i++) {
+        const argId = n.args[i];
+        const argNode = fn.ops.get(argId);
+        // Per-slot invariant passthrough: immutable inputs (consts / function params) that are
+        // never modified by outputs or branches need no local slot at all.
+        if (
+          !outChanged[i] &&
+          !branched[i] &&
+          (isOp(argNode, 'const') || (isOp(argNode, 'arg') && argNode.opts.scope === undefined))
+        ) {
+          passSlots[i] = argId;
+          outIdx.push(-1);
+          continue;
         }
-        ops.push({ TAG: 'end' });
-        isVoid = true;
-      } else {
-        const argTypes = getRetTypes(n.args);
-        const outTypes = getRetTypes(n.outputs); // same as args
-        const blockType = !opts.wasmBlockType ? 'void' : { inputs: argTypes, outputs: outTypes };
-        const coalesceWasm = !opts.wasmBlockType && !!opts.lowerWasm;
-        const branched = branchChanges(idx, n);
-        const outChanged = n.outputs.map((id, i) => !isBlockArg(id, idx, i));
-        const passSlots: (NodeIdx | undefined)[] = n.args.map(() => undefined);
-        const outIdx: number[] = [];
-        const reusedLocals = new Set<number>();
-        for (let i = 0; i < n.args?.length; i++) {
-          const argId = n.args[i];
-          const argNode = fn.ops.get(argId);
-          // Per-slot invariant passthrough: immutable inputs (consts / function params) that are
-          // never modified by outputs or branches need no local slot at all.
+        // Parent-child state coalescing: reuse enclosing block/loop state local when this
+        // block/loop consumes that slot as its last use and the parent does not expect the
+        // pre-mutation value at its own exit.
+        if (isOp(argNode, 'arg') && argNode.opts.scope && callIdx[argNode.opts.scope]) {
+          const pScope = argNode.opts.scope as NodeIdx;
+          const pPos = argNode.opts.pos as number;
+          const pLocal = callIdx[pScope][pPos];
+          const pNode = as(fn.ops.get(pScope), 'block', 'loop');
+          const argUsers = usedBy.get(argId);
+          const singleSlotUse = n.args.filter((a) => a === argId).length === 1;
+          const noLateUsers =
+            !argUsers ||
+            Array.from(argUsers).every(
+              (u) => u === idx || (u !== pScope && utils.Path.cmp(u, idx) < 0)
+            );
+          const hasInterveningLoop = () => {
+            for (const cur of fn.ops.getStack(idx)) {
+              if (cur.idx === idx || cur.idx === pScope) continue;
+              if (utils.Path.isParent(pScope, cur.idx) && cur.node.kind === 'loop') return true;
+            }
+            return false;
+          };
+          const readsLocal = (instrs: Instr | Instr[], localId: number): boolean => {
+            if (Array.isArray(instrs)) return instrs.some((op) => readsLocal(op, localId));
+            return instrs?.TAG === 'local.get' && Number(instrs.data) === localId;
+          };
+          const hasDeferredRead = (localId: number): boolean => {
+            for (const k in singleUsed) if (readsLocal(singleUsed[k], localId)) return true;
+            return false;
+          };
           if (
-            coalesceWasm &&
-            !outChanged[i] &&
-            !branched[i] &&
-            (isOp(argNode, 'const') || (isOp(argNode, 'arg') && argNode.opts.scope === undefined))
+            pLocal >= 0 &&
+            !reusedLocals.has(pLocal) &&
+            singleSlotUse &&
+            noLateUsers &&
+            !pNode.outputs.includes(argId) &&
+            !hasInterveningLoop() &&
+            !hasDeferredRead(pLocal)
           ) {
-            passSlots[i] = argId;
-            outIdx.push(-1);
+            reusedLocals.add(pLocal);
+            outIdx.push(pLocal);
             continue;
           }
-          // Parent-child state coalescing: reuse enclosing block/loop state local when this
-          // block/loop consumes that slot as its last use and the parent does not expect the
-          // pre-mutation value at its own exit.
-          if (
-            coalesceWasm &&
-            isOp(argNode, 'arg') &&
-            argNode.opts.scope &&
-            callIdx[argNode.opts.scope]
-          ) {
-            const pScope = argNode.opts.scope as NodeIdx;
-            const pPos = argNode.opts.pos as number;
-            const pLocal = callIdx[pScope][pPos];
-            const pNode = as(fn.ops.get(pScope), 'block', 'loop');
-            const argUsers = usedBy.get(argId);
-            const singleSlotUse = n.args.filter((a) => a === argId).length === 1;
-            const noLateUsers =
-              !argUsers ||
-              Array.from(argUsers).every(
-                (u) => u === idx || (u !== pScope && utils.Path.cmp(u, idx) < 0)
-              );
-            const hasInterveningLoop = () => {
-              for (const cur of fn.ops.getStack(idx)) {
-                if (cur.idx === idx || cur.idx === pScope) continue;
-                if (utils.Path.isParent(pScope, cur.idx) && cur.node.kind === 'loop') return true;
-              }
-              return false;
-            };
-            const readsLocal = (instrs: Instr | Instr[], localId: number): boolean => {
-              if (Array.isArray(instrs)) return instrs.some((op) => readsLocal(op, localId));
-              return instrs?.TAG === 'local.get' && Number(instrs.data) === localId;
-            };
-            const hasDeferredRead = (localId: number): boolean => {
-              for (const k in singleUsed) if (readsLocal(singleUsed[k], localId)) return true;
-              return false;
-            };
-            if (
-              pLocal >= 0 &&
-              !reusedLocals.has(pLocal) &&
-              singleSlotUse &&
-              noLateUsers &&
-              !pNode.outputs.includes(argId) &&
-              !hasInterveningLoop() &&
-              !hasDeferredRead(pLocal)
-            ) {
-              reusedLocals.add(pLocal);
-              outIdx.push(pLocal);
-              continue;
-            }
-          }
-          const setId = getNextId(argTypes[i] as TypeName, false);
-          outIdx.push(setId);
         }
-        if (passSlots.some((x) => x !== undefined)) slotPass[idx] = passSlots;
-        callIdx[idx] = outIdx; // can do this once
-        // Detect tail conditional backedge on void Wasm loops (`br_if 0` yielding identical
-        // state to fallthrough `outputs`) so both paths share one state save and one branch.
-        if (coalesceWasm && n.kind === 'loop' && n.nodes?.length) {
-          let lastI = n.nodes.length - 1;
-          while (lastI >= 0 && !n.nodes[lastI]) lastI--;
-          if (lastI >= 0) {
-            const lastNode = n.nodes[lastI];
-            if (isOp(lastNode, 'br_if') && lastNode.opts.depth === 0) {
-              const bVals = branchValues(lastNode);
-              if (bVals.length === n.outputs.length && bVals.every((v, k) => v === n.outputs[k])) {
-                const lastIdx = utils.Path._encode([...nPath, lastI]);
-                tailLoopBranch.set(lastIdx, idx);
-                loopTailSaved.add(idx);
-              }
-            }
-          }
-        }
-        const saveState = (changed?: boolean[], drop = false) => {
-          for (let i = outIdx.length - 1; i >= 0; i--) {
-            if (outIdx[i] < 0) continue;
-            if (!changed || changed[i]) ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
-            else if (drop) ops.push({ TAG: 'drop' });
-          }
-        };
-        // save arguments to state
-        if (coalesceWasm) {
-          ops.length = 0;
-          const entryChanged = outIdx.map((lid, i) => lid >= 0 && !isSameLocal(argInstrs[i], lid));
-          for (let i = 0; i < outIdx.length; i++) if (entryChanged[i]) pushOps(argInstrs[i]);
-          saveState(entryChanged);
-        } else if (!opts.wasmBlockType) {
-          saveState();
-        }
-        ops.push({ TAG: n.kind, data: blockType, hoist: outIdx.filter((id) => id >= 0) });
-        if (opts.wasmBlockType) saveState();
-        for (let i = 0; i < n.nodes!.length; i++) {
-          if (!n.nodes![i]) continue;
-          pushOps(processNode(utils.Path._encode([...nPath, i])));
-        }
-        const returnedChanged = outChanged.map((id, i) => id || branched[i]);
-        if (opts.wasmBlockType) {
-          pushOps(n.outputs.flatMap((i) => getArg(i)));
-        } else if (!loopTailSaved.has(idx)) {
-          const exitInstrs = n.outputs.map((id, i) =>
-            outIdx[i] >= 0 && outChanged[i] ? getArg(id) : undefined
-          );
-          const exitChanged = exitInstrs.map(
-            (ins, i) => ins !== undefined && !isSameLocal(ins, outIdx[i])
-          );
-          for (let i = 0; i < n.outputs.length; i++) if (exitChanged[i]) pushOps(exitInstrs[i]!);
-          saveState(exitChanged);
-        }
-        ops.push({ TAG: 'end' });
-        // save returned state
-        // Identity state slots are already in their locals; reassigning them only grows output.
-        if (opts.wasmBlockType) saveState(returnedChanged, true);
-        isVoid = true;
+        const setId = getNextId(argTypes[i] as TypeName, false);
+        outIdx.push(setId);
       }
+      if (passSlots.some((x) => x !== undefined)) slotPass[idx] = passSlots;
+      callIdx[idx] = outIdx; // can do this once
+      // Detect tail conditional backedge on void loops (`br_if 0` yielding identical
+      // state to fallthrough `outputs`) so both paths share one state save and one branch.
+      if (n.kind === 'loop' && n.nodes?.length) {
+        let lastI = n.nodes.length - 1;
+        while (lastI >= 0 && !n.nodes[lastI]) lastI--;
+        if (lastI >= 0) {
+          const lastNode = n.nodes[lastI];
+          if (isOp(lastNode, 'br_if') && lastNode.opts.depth === 0) {
+            const bVals = branchValues(lastNode);
+            if (bVals.length === n.outputs.length && bVals.every((v, k) => v === n.outputs[k])) {
+              const lastIdx = utils.Path._encode([...nPath, lastI]);
+              tailLoopBranch.set(lastIdx, idx);
+              loopTailSaved.add(idx);
+            }
+          }
+        }
+      }
+      const saveState = (changed?: boolean[]) => {
+        for (let i = outIdx.length - 1; i >= 0; i--) {
+          if (outIdx[i] < 0) continue;
+          if (!changed || changed[i]) ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
+        }
+      };
+      // save arguments to state
+      ops.length = 0;
+      const entryChanged = outIdx.map((lid, i) => lid >= 0 && !isSameLocal(argInstrs[i], lid));
+      for (let i = 0; i < outIdx.length; i++) if (entryChanged[i]) pushOps(argInstrs[i]);
+      saveState(entryChanged);
+      ops.push({ TAG: n.kind, data: 'void' });
+      for (let i = 0; i < n.nodes!.length; i++) {
+        if (!n.nodes![i]) continue;
+        pushOps(processNode(utils.Path._encode([...nPath, i])));
+      }
+      if (!loopTailSaved.has(idx)) {
+        const exitInstrs = n.outputs.map((id, i) =>
+          outIdx[i] >= 0 && outChanged[i] ? getArg(id) : undefined
+        );
+        const exitChanged = exitInstrs.map(
+          (ins, i) => ins !== undefined && !isSameLocal(ins, outIdx[i])
+        );
+        for (let i = 0; i < n.outputs.length; i++) if (exitChanged[i]) pushOps(exitInstrs[i]!);
+        saveState(exitChanged);
+      }
+      ops.push({ TAG: 'end' });
+      isVoid = true;
     } else if (isOp(n, 'br_if', 'br')) {
       const pDepth = branchTarget(idx, n);
       const pNode = as(pDepth.node, 'block', 'loop');
@@ -1658,20 +1582,13 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       const asInstrs = (instrs: Instr | Instr[]) => (Array.isArray(instrs) ? instrs : [instrs]);
       const yieldInstrs = argInstrs.slice(0, len).map(asInstrs);
       const condInstr = n.op === 'br_if' ? asInstrs(argInstrs[argInstrs.length - 1]) : undefined;
-      const pureBranchValue = (op: Instr) => op.TAG === 'local.get' || op.TAG.endsWith('.const');
-      const guardBranch =
-        opts.wasmBlockType &&
-        opts.lowerWasm &&
-        n.op === 'br_if' &&
-        len > 4 &&
-        yieldInstrs.every((instrs) => instrs.every(pureBranchValue));
       const changed = n.args
         .slice(0, len)
         .map(
           (id, i) =>
             outIdx[i] >= 0 &&
             !isBlockArg(id, pDepth.idx, i) &&
-            !(opts.lowerWasm && !opts.wasmBlockType && isSameLocal(yieldInstrs[i], outIdx[i]))
+            !isSameLocal(yieldInstrs[i], outIdx[i])
         );
       const saveBranchState = (values: any[]) => {
         if (!opts.lowerWasm && parallelHazard(n.args.slice(0, len), targetArgIds, changed)) {
@@ -1694,12 +1611,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         for (let i = outIdx.length - 1; i >= 0; i--)
           if (changed[i]) ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
       };
-      const passthrough = pDepth ? passthroughOut[pDepth.idx] : undefined;
-      if (passthrough && branchValues(n).length === passthrough.length) {
-        ops.length = 0; // remove yielded values; passthrough block has no result stack.
-        if (n.op === 'br_if') pushOps(condInstr!);
-        ops.push({ TAG: n.op, data: BigInt(n.opts.depth) });
-      } else if (tailLoopBranch.has(idx)) {
+      if (tailLoopBranch.has(idx)) {
         // Hoisted tail loop backedge: save state unconditionally (identical to fallthrough)
         // and execute a single conditional `br_if 0` with no guard block.
         ops.length = 0;
@@ -1729,7 +1641,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
             ops.push({ TAG: 'br_if', data: _0n });
           }
         }
-      } else if (!opts.wasmBlockType && n.op === 'br_if' && n.args.length > 1) {
+      } else if (n.op === 'br_if' && n.args.length > 1) {
         ops.length = 0; // remove args
         if (!changed.includes(true)) {
           pushOps(condInstr!);
@@ -1745,29 +1657,12 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         saveBranchState(yieldInstrs);
         ops.push({ TAG: 'br', data: BigInt(n.opts.depth + 1) });
         ops.push({ TAG: 'end' });
-      } else if (guardBranch) {
-        // Guarding avoids pushing many pure branch values only to drop them when cond is false.
-        ops.length = 0;
-        ops.push({ TAG: 'block', data: 'void', hoist: [] });
-        pushOps(condInstr!);
-        ops.push({ TAG: 'i32.eqz' });
-        ops.push({ TAG: 'br_if', data: _0n });
-        for (const instrs of yieldInstrs) pushOps(instrs);
-        ops.push({ TAG: 'br', data: BigInt(n.opts.depth + 1) });
-        ops.push({ TAG: 'end' });
       } else {
-        if (!opts.wasmBlockType) {
-          if (n.op === 'br') {
-            ops.length = 0;
-            saveBranchState(yieldInstrs);
-          } else {
-            for (let i = outIdx.length - 1; i >= 0; i--)
-              if (outIdx[i] >= 0) ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
-          }
+        if (n.op === 'br') {
+          ops.length = 0;
+          saveBranchState(yieldInstrs);
         }
         ops.push({ TAG: n.op, data: BigInt(n.opts.depth) });
-        // won't eat wholes stack if condition failed: need to drop
-        if (opts.wasmBlockType) for (let i = 0; i < len; i++) ops.push({ TAG: 'drop' });
       }
       isVoid = true;
     } else if (isOp(n, 'checkBounds')) {
@@ -1859,95 +1754,15 @@ const pruneDeadLocals = (fn: any): void => {
   fn.instructions = instrs;
 };
 // Share temporary local slots using structured-CFG dominance and loop-aware live intervals.
-// Parameters and JS-hoisted block locals stay separate; when a function exceeds 128 locals,
+// Parameters stay separate; when a function exceeds 128 locals,
 // hot slots are sorted into the lowest indices so LEB128 local operands stay 1 byte.
-const reuseLocals = (fn: any, lowerWasm = false): void => {
+const reuseLocals = (fn: any): void => {
   if (!fn.instructions || !fn.locals) return;
   const base = fn.inputs.length;
   const types: string[] = fn.locals.flatMap((g: any) => Array(Number(g.count)).fill(g.type));
   if (!types.length) return;
   const instrs: any[] = fn.instructions;
-  if (!lowerWasm) {
-    // JS backend relies on per-region single-assignment `const` and helper split live sets.
-    const spans = types.map((type, i) => ({
-      type,
-      id: base + i,
-      start: -1,
-      end: -1,
-      region: -1,
-      pinned: false,
-    }));
-    let region = 0;
-    for (let i = 0; i < instrs.length; i++) {
-      const op = instrs[i];
-      for (const id of op.hoist || []) if (id >= base) spans[id - base].pinned = true;
-      if (
-        [
-          'block',
-          'loop',
-          'if',
-          'else',
-          'end',
-          'br',
-          'br_if',
-          'br_table',
-          'return',
-          'unreachable',
-        ].includes(op.TAG)
-      )
-        region++;
-      if (!['local.get', 'local.set', 'local.tee'].includes(op.TAG)) continue;
-      const id = Number(op.data);
-      if (id < base) continue;
-      const span = spans[id - base];
-      if (span.start < 0) {
-        span.start = i;
-        span.region = region;
-        if (op.TAG === 'local.get') span.pinned = true;
-      }
-      span.end = i;
-      if (span.region !== region) span.pinned = true;
-    }
-    const map = Array.from({ length: base }, (_, i) => i),
-      assigned: string[] = [];
-    for (const span of spans)
-      if (span.pinned || span.start < 0) {
-        map[span.id] = base + assigned.length;
-        assigned.push(span.type);
-      }
-    const pools = new Map<string, { id: number; end: number }[]>();
-    for (const span of spans
-      .filter((s) => !s.pinned && s.start >= 0)
-      .sort((a, b) => a.start - b.start)) {
-      const key = `${span.region}:${span.type}`;
-      if (!pools.has(key)) pools.set(key, []);
-      const pool = pools.get(key)!;
-      let slot = pool.find((s) => s.end < span.start);
-      if (!slot) {
-        slot = { id: base + assigned.length, end: span.end };
-        assigned.push(span.type);
-        pool.push(slot);
-      }
-      slot.end = span.end;
-      map[span.id] = slot.id;
-    }
-    if (assigned.length === types.length) return;
-    const groups: { type: string; count: number }[] = [];
-    for (const type of assigned) {
-      if (groups.at(-1)?.type === type) groups.at(-1)!.count++;
-      else groups.push({ type, count: 1 });
-    }
-    fn.instructions = instrs.map((instr: any) => {
-      const op = { ...instr };
-      if (['local.get', 'local.set', 'local.tee'].includes(op.TAG))
-        op.data = BigInt(map[Number(op.data)]);
-      if (op.hoist) op.hoist = op.hoist.map((id: number) => map[id]);
-      return op;
-    });
-    fn.locals = groups;
-    return;
-  }
-  // Wasm target: build structured block tree for exact dominance and loop-aware live intervals.
+  // Build structured block tree for exact dominance and loop-aware live intervals.
   type BlockInfo = { id: number; parent: number; kind: string; start: number; end: number };
   const blocks: BlockInfo[] = [
     { id: 0, parent: -1, kind: 'root', start: 0, end: instrs.length - 1 },
@@ -2074,22 +1889,21 @@ const reuseLocals = (fn: any, lowerWasm = false): void => {
       if (map[id] >= base) map[id] = base + slotRemap[map[id] - base];
     }
   }
-  const unchanged =
-    finalAssigned.length === types.length &&
-    finalAssigned.every((t, i) => t === types[i]) &&
-    map.every((m, id) => m === id);
-  if (unchanged) return;
   const groups: { type: string; count: number }[] = [];
   for (const type of finalAssigned) {
     if (groups.at(-1)?.type === type) groups.at(-1)!.count++;
     else groups.push({ type, count: 1 });
   }
+  const unchanged =
+    finalAssigned.length === types.length &&
+    ((base + assigned.length <= 128 && groups.length >= fn.locals.length) ||
+      (finalAssigned.every((t, i) => t === types[i]) && map.every((m, id) => m === id)));
+  if (unchanged) return;
   fn.instructions = instrs.map((instr: any) => {
     // Positions can share an instruction object; never remap the same object twice.
     const op = { ...instr };
     if (op.TAG === 'local.get' || op.TAG === 'local.set' || op.TAG === 'local.tee')
       op.data = BigInt(map[Number(op.data)]);
-    if (op.hoist) op.hoist = op.hoist.map((id: number) => map[id]).filter((id: number) => id >= 0);
     return op;
   });
   fn.locals = groups;
@@ -2387,9 +2201,9 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
   fns.push(...moduleNode.toInstrs(opts));
   // A few lowering paths can leave final store/copy shapes after per-function emission; sweep once here too.
   for (const fn of fns) if (fn.instructions) fn.instructions = peepholeInstrs(fn.instructions);
-  if (opts.lowerWasm && opts.optimize) for (const fn of fns) pruneDeadLocals(fn);
+  if (opts.optimize) for (const fn of fns) pruneDeadLocals(fn);
   // Always sort functions, so there are minimal changes in generated code
-  for (const fn of fns) reuseLocals(fn, !!opts.lowerWasm);
+  for (const fn of fns) reuseLocals(fn);
   fns.sort((a, b) => a.name.localeCompare(b.name));
   const wasmMod = {
     name: mod.name,

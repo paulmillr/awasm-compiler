@@ -25,59 +25,6 @@ describe('JS', () => {
     deepStrictEqual(Object.prototype.hasOwnProperty.call(protoParsed, '__proto__'), true);
     deepStrictEqual(protoParsed.__proto__, 7);
   });
-  it('isLiveAfter', () => {
-    const dead = [
-      { TAG: 'local.get', data: 0n },
-      { TAG: 'drop' },
-      { TAG: 'local.set', data: 0n },
-      { TAG: 'i32.const', data: 1n },
-      { TAG: 'local.set', data: 0n },
-      { TAG: 'end' },
-    ];
-    deepStrictEqual(js.__TEST.isLiveAfter(dead as any, 3, 0), false);
-    const live = [
-      { TAG: 'local.get', data: 0n },
-      { TAG: 'drop' },
-      { TAG: 'local.set', data: 0n },
-      { TAG: 'i32.const', data: 1n },
-      { TAG: 'local.get', data: 0n },
-      { TAG: 'end' },
-    ];
-    deepStrictEqual(js.__TEST.isLiveAfter(live as any, 3, 0), true);
-  });
-  it('split helper returns use object shorthand for locals', () => {
-    const n = 12;
-    const instructions = [];
-    for (let i = 0; i < n; i++)
-      instructions.push(
-        { TAG: 'i32.const', data: BigInt(i) },
-        { TAG: 'local.set', data: BigInt(i) }
-      );
-    instructions.push({ TAG: 'block', data: 'void', hoist: [] }, { TAG: 'end' });
-    for (let i = 0; i < n; i++) instructions.push({ TAG: 'local.get', data: BigInt(i) });
-    instructions.push({ TAG: 'end' });
-    const raw = js.createJS(
-      {
-        memory: { size: 0 },
-        functions: [
-          {
-            name: 'main',
-            export: true,
-            inputs: [],
-            outputs: Array(n).fill('i32'),
-            locals: [],
-            instructions,
-          },
-        ],
-      } as any,
-      {},
-      { jsOpsPerFn: 10 }
-    );
-    deepStrictEqual(
-      raw.split('\n').filter((line) => line.startsWith('return {v0')),
-      ['return {v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11};']
-    );
-  });
   it('call tail remains live across skippable block assignment', () => {
     const mod = {
       functions: [
@@ -284,12 +231,8 @@ const __buf = new ArrayBuffer(1024);
 if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');
 
 const memory_i32 = new Int32Array(__buf);
-
-
-
 function main() {
-${'    '}
-    const __awasm_mem0 = memory_i32[0];
+const __awasm_mem0 = memory_i32[0];
 const __awasm_mem1 = memory_i32[1];
 return (__awasm_mem0 ^ __awasm_mem1);
 }
@@ -377,9 +320,9 @@ const instance = { exports: {main, memory: { buffer: __buf }}};
     deepStrictEqual(smallJs.get(), 77);
   });
 
-  it('jsStateArray supports i64 block state without Float64Array TypeError and emitRegion tracks string local mutability', () => {
+  it('initializes i64 locals to 0n and rejects non-void blocks', () => {
     const rawMod = {
-      name: 'i64_state_arr',
+      name: 'i64_void_block',
       memory: { size: 0 },
       functions: [
         {
@@ -389,23 +332,35 @@ const instance = { exports: {main, memory: { buffer: __buf }}};
           export: true,
           locals: [{ count: 1n, type: 'i64' }],
           instructions: [
+            { TAG: 'block', data: 'void' },
             { TAG: 'local.get', data: 0n },
-            { TAG: 'block', data: { inputs: ['i64'], outputs: ['i64'] } },
             { TAG: 'local.set', data: 1n },
-            { TAG: 'local.get', data: 1n },
             { TAG: 'end', data: undefined },
-            { TAG: 'local.set', data: 1n },
             { TAG: 'local.get', data: 1n },
             { TAG: 'end', data: undefined },
           ],
         },
       ],
     };
-    const code = js.createJS(rawMod as any, { jsStateArray: true });
-    // Should use a plain JS array (not Float64Array) so BigInt i64 values don't throw TypeError
-    deepStrictEqual(code.includes('Float64Array'), false);
+    const code = js.createJS(rawMod as any, {});
+    deepStrictEqual(code.includes('let v1 = 0n;'), true);
     const inst = js.exec(js.wrapModule(rawMod as any, code, {}));
     deepStrictEqual(inst.pass64(0x123456789abcdef0n), 0x123456789abcdef0n);
+    const nonVoidMod = {
+      ...rawMod,
+      functions: [
+        {
+          ...rawMod.functions[0],
+          instructions: [
+            { TAG: 'local.get', data: 0n },
+            { TAG: 'block', data: { inputs: ['i64'], outputs: ['i64'] } },
+            { TAG: 'end', data: undefined },
+            { TAG: 'end', data: undefined },
+          ],
+        },
+      ],
+    };
+    throws(() => js.createJS(nonVoidMod as any, {}), /non-void block\/loop/);
   });
 });
 

@@ -110,72 +110,6 @@ export function memViews(segments: Segments, opts: CompilerOpts = {}): Record<st
   return res;
 }
 
-const controlEnd = (instructions: Instr[], pos: number): number => {
-  let depth = 0;
-  for (let i = pos + 1; i < instructions.length; i++) {
-    const it = instructions[i];
-    if (['block', 'loop', 'if'].includes(it.TAG)) depth++;
-    if (it.TAG !== 'end') continue;
-    if (depth === 0) return i;
-    depth--;
-  }
-  return pos;
-};
-const readsBeforeSet = (instructions: Instr[], start: number, end: number, id: number): boolean => {
-  for (let i = start; i < end; i++) {
-    const it = instructions[i];
-    if (it.TAG === 'local.get' && Number(it.data) === id) return true;
-    if ((it.TAG === 'local.set' || it.TAG === 'local.tee') && Number(it.data) === id) return false;
-    if (!['block', 'loop', 'if'].includes(it.TAG)) continue;
-    const next = controlEnd(instructions, i);
-    if (readsBeforeSet(instructions, i + 1, next, id)) return true;
-    i = next;
-  }
-  return false;
-};
-const isLiveAfter = (
-  instructions: Instr[],
-  pos: number,
-  id: number,
-  crossed?: () => void
-): boolean => {
-  let crossedControl = false;
-  for (let i = pos; i < instructions.length; i++) {
-    const it = instructions[i];
-    if (it.TAG === 'local.get' && Number(it.data) === id) {
-      if (crossedControl) crossed?.();
-      return true;
-    }
-    if ((it.TAG === 'local.set' || it.TAG === 'local.tee') && Number(it.data) === id) return false;
-    if (!['block', 'loop', 'if'].includes(it.TAG)) continue;
-    const end = controlEnd(instructions, i);
-    if (readsBeforeSet(instructions, i + 1, end, id)) return true;
-    crossedControl = true;
-    i = end;
-  }
-  return false;
-};
-
-export const __TEST: Readonly<{ isLiveAfter: typeof isLiveAfter }> = /* @__PURE__ */ Object.freeze({
-  isLiveAfter,
-});
-
-// Backreferences require both paths to save byte-identical state and jump to the same label.
-const commonStateJump =
-  /^if \((.+)\) \{\n((?:s\d+ = .+;\n)*)(s\d+ = .+;)continue (L\d+);\n}\n\2\3break \4;}$/gm;
-const hoistCommonStateJumps = (src: string) => {
-  let condIdx = 0;
-  return src.replace(commonStateJump, (original, condition, prefix, last, label) => {
-    const cond = `__awasm_cond${condIdx++}`;
-    const replace =
-      `const ${cond} = ${condition};\n${prefix}${last}\n` +
-      `if (${cond}) {\ncontinue ${label};\n}\nbreak ${label};}`;
-    return replace.length < original.length ? replace : original;
-  });
-};
-
-const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 function isNumber(n: string | number) {
   if (typeof n === 'number') return true;
   return `${+n}` === n;
@@ -697,68 +631,24 @@ function processInstructions(
   return;
 }
 
-/**
- * Split generated function into multiple smaller function because after ~60kb limit v8 will refuse to
- * optimize code.
- */
-function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true, stateArrayIdx = 0) {
+function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true) {
   const name = fn.name;
-  if (!fn.name) throw new Error('unknown name');
+  if (!name) throw new Error('unknown name');
   const { instructions } = fn;
-  const inputs = fn.inputs.map((_: any, i: any) => `v${i}`);
-  const vName = opts.jsStateArray ? `SV${stateArrayIdx}` : undefined;
-  const stateTypes: string[] = [];
-  if (opts.jsStateArray) {
-    stateTypes.push(...fn.inputs);
-    for (const { count, type } of fn.locals) for (let i = 0; i < count; i++) stateTypes.push(type);
+  const inputs: string[] = fn.inputs.map((_: any, i: number) => `v${i}`);
+  const localInits: string[] = [];
+  let localId = inputs.length;
+  for (const { type, count } of fn.locals || []) {
+    const init = type === 'i64' ? '0n' : '0';
+    for (let k = 0; k < Number(count); k++) localInits.push(`v${localId++} = ${init}`);
   }
 
-  const LIMIT = opts.jsOpsPerFn || 60_000;
-  // 1. collect how much times each variable was set (if 1, then it is immutable)
-  const varAssigned: Record<number, number> = {};
-  const varRead: Record<number, number> = {};
-  for (const i of instructions) {
-    if (i.TAG === 'local.get') {
-      const idx = Number(i.data);
-      if (varRead[idx] === undefined) varRead[idx] = 0;
-      varRead[idx]++;
-    }
-    if (!['local.set', 'local.tee'].includes(i.TAG)) continue;
-    let idx = Number(i.data); // is bigint inside
-    if (varAssigned[idx] === undefined) varAssigned[idx] = 0;
-    varAssigned[idx]++;
-  }
-  const varMutable = new Set();
-  for (const k in varAssigned) if (varAssigned[k] > 1) varMutable.add(k);
-  const isDeadVar = (id: number) => !varRead[id];
-  // 2. now lets merge stack
   const stack = new Stack();
+  const lines: string[] = [];
+  if (localInits.length) lines.push(`let ${localInits.join(', ')};`);
   let maxCallIdx = 0;
   let labelIdx = 0;
-  let lStateIdx = 0;
-  let saveTmpIdx = 0;
   let stackTmpIdx = 0;
-  let stackArgs: Set<number> = new Set();
-  let stackLines: string[] = [];
-  let stackProvides: number[] = [];
-  // Split helpers are top-level functions; pending break/continue lines must stay with labels.
-  let stackControl = false;
-  const controlOp = { TAG: 'stack-control' };
-  const forcedMutable = new Set<number>();
-  const forcedDeclared = new Set<number>(inputs.map((_: string, i: number) => i));
-  for (const i of instructions) {
-    // Guard blocks are also void blocks, but only state-carrying blocks have hoist locals.
-    if ((i.TAG === 'block' || i.TAG === 'loop') && i.data === 'void')
-      for (const id of i.hoist || []) forcedMutable.add(id);
-  }
-  const collapseStack: {
-    line: string;
-    args: typeof stackArgs;
-    op?: any;
-    provides: number[];
-    aliases: Record<number, string>;
-  }[] = []; // new instructions
-  const aliases: Record<number, string> = {};
 
   const stackPop = (pos: number) => {
     if (!stack.length) {
@@ -767,667 +657,97 @@ function generateInstructions(fn: any, opts: CompilerOpts = {}, isLE = true, sta
     }
     return stack.pop()!;
   };
-
-  const flushStack = (
-    line: string,
-    op?: any,
-    provides?: number | number[],
-    allowNonEmpty = false,
-    peek = false
-  ) => {
-    if (stack.length) {
-      if (!allowNonEmpty) {
-        console.log('non empty stack after static line', stack, op, line);
-        throw new Error('non empty stack after static line');
-      }
-      if (line) stackLines.push(line);
-      if (op) stackControl = true;
-      if (provides !== undefined) {
-        if (Array.isArray(provides)) stackProvides.push(...provides);
-        else stackProvides.push(provides);
-      }
-    } else {
-      const collapseLine = [...stackLines, line].join('\n');
-      const hasStateAlias = opts.jsStateArray && /\bs\d+\b/.test(collapseLine);
-      collapseStack.push({
-        line: collapseLine,
-        args: stackArgs,
-        op: op || (stackControl || hasStateAlias ? controlOp : undefined),
-        provides: stackProvides.concat(provides !== undefined ? provides : []),
-        aliases: { ...aliases },
-      });
-      // A peek preserves branch operands, not the memory snapshots already emitted above.
-      stackLines = [];
-      if (!peek) {
-        stackArgs = new Set();
-        stackProvides = [];
-        stackControl = false;
-      }
-    }
-  };
-  const getVar = (id: number) => aliases[id] || (opts.jsStateArray ? `${vName}[${id}]` : `v${id}`);
-  const setVarName = (id: number) => (opts.jsStateArray ? `${vName}[${id}]` : `v${id}`);
-  const nameRegExp = (name: string, flags = '') =>
-    simpleName(name)
-      ? new RegExp(`\\b${escapeRegExp(name)}\\b`, flags)
-      : new RegExp(escapeRegExp(name), flags);
-  const hasName = (src: string, name: string) => nameRegExp(name).test(src);
-  const replaceName = (src: string, name: string, value: string) =>
-    src.replace(nameRegExp(name, 'g'), value);
   const preserveStackRefs = (id: number) => {
-    if (!stack.length) return '';
-    const name = setVarName(id);
-    if (!stack.some((i) => hasName(i, name))) return '';
+    if (!stack.length) return;
+    const varName = `v${id}`;
+    const re = new RegExp(`\\b${varName}\\b`);
+    if (!stack.some((s) => re.test(s))) return;
     const tmp = `__awasm_stack${stackTmpIdx++}`;
-    for (let i = 0; i < stack.length; i++) stack[i] = replaceName(stack[i], name, tmp);
-    return `const ${tmp} = ${name};\n`;
+    const reAll = new RegExp(`\\b${varName}\\b`, 'g');
+    for (let k = 0; k < stack.length; k++) stack[k] = stack[k].replace(reAll, tmp);
+    lines.push(`const ${tmp} = ${varName};`);
   };
   const materializeMem = (value: string) => {
     const tmp = `__awasm_mem${stackTmpIdx++}`;
-    stackLines.push(`const ${tmp} = ${value};`);
+    lines.push(`const ${tmp} = ${value};`);
     return tmp;
   };
-  const saveStateVars = (stateVars: number[], args: string[]) => {
-    const saves = stateVars
-      .map((id, pos) => ({ id, value: args[pos] }))
-      .filter(({ id, value }) => value !== `s${id}`);
-    const targets = saves.map(({ id }) => `s${id}`);
-    const temps: string[] = [];
-    const lines: string[] = [];
-    for (const save of saves) {
-      let value = save.value;
-      if (targets.some((name) => hasName(value, name))) {
-        const tmp = `__awasm_state${saveTmpIdx++}`;
-        temps.push(`const ${tmp} = ${value};`);
-        value = tmp;
-      }
-      lines.push(`s${save.id} = ${value};`);
+  const flushMemStack = () => {
+    for (let k = 0; k < stack.length; k++) {
+      if (!stack.mem[k]) continue;
+      stack[k] = materializeMem(stack[k]);
+      stack.mem[k] = false;
     }
-    return temps.concat(lines).join('\n');
   };
-  const stateValue = (id: number, value: string) => {
-    const type = stateTypes[id];
-    if (type === 'i32') return `((${value}) | 0)`;
-    if (type === 'f32') return `Math.fround(${value})`;
-    return value;
-  };
-  const retValue = (pos: number, value: string) => {
-    const type = fn.outputs[pos];
-    if (!opts.jsStateArray || type !== 'i32') return value;
-    return `((${value}) | 0)`;
-  };
-  const getSetVar = (id: number, value: string) => {
-    delete aliases[id];
-    let res = `${getVar(id)} = ${opts.jsStateArray ? stateValue(id, value) : value};`;
-    if (!opts.jsStateArray && forcedMutable.has(id)) {
-      if (!forcedDeclared.has(id)) {
-        forcedDeclared.add(id);
-        res = `let ${res}`;
-      }
-      return res;
-    }
-    if (!opts.jsStateArray) res = `${varMutable.has(String(id)) ? 'var' : 'const'} ${res}`;
-    return res;
-  };
-  const flushPending = () => {
-    if (stack.length) return;
-    if (stackLines.length || stackProvides.length)
-      collapseStack.push({
-        line: stackLines.join('\n'),
-        args: stackArgs,
-        provides: stackProvides,
-        aliases: { ...aliases },
-      });
-    stackArgs = new Set();
-    stackLines = [];
-    stackProvides = [];
-  };
-  const blockStack: { kind: 'loop' | 'block'; label: string; op: Instr; stateVars: number[] }[] =
-    [];
+
+  const blockStack: { kind: 'loop' | 'block'; label: string }[] = [];
   for (let pos = 0; pos < instructions.length; pos++) {
     const i = instructions[pos];
-    const eatTail = (
-      outs: string[],
-      forceMutableOnControl = false,
-      ids?: number[],
-      aliasSets = false
-    ) => {
-      let line = '';
-      const sets = instructions.slice(pos + 1, pos + 1 + outs.length);
-      const nextPos = pos + 1 + outs.length;
-      const tails: { idx?: number; tee: boolean }[] = [];
-      for (let j = 0; j < sets.length; j++) {
-        const i = sets[j];
-        if (i.TAG === 'drop') {
-          tails.push({ tee: false });
-          continue;
-        }
-        if (i.TAG !== 'local.set' && i.TAG !== 'local.tee')
-          throw new Error('non set/drop after result');
-        // Result tails consume call/block/end outputs in reverse order. A tee is only valid
-        // in the final raw tail slot where it preserves the one value a following get used.
-        if (i.TAG === 'local.tee' && j !== sets.length - 1) throw new Error('non-final tee tail');
-        tails.push({ idx: Number(i.data), tee: i.TAG === 'local.tee' });
-      }
-      pos += outs.length; // +1 after for should compensate? (not sure!)
-      tails.reverse(); // they will eat stack in reverse order? (not sure!)
-      const live: number[] = [];
-      const pushes: { idx: number; value: string }[] = [];
-      // Preserve stack-pop order: later result assignments may reuse the same local.
-      for (let i = outs.length - 1; i >= 0; i--) {
-        const { idx: id, tee } = tails[i];
-        if (id === undefined) {
-          // Dropped typed-block identity results are still readable from the block state temp.
-          if (ids) aliases[ids[i]] = outs[i];
-          continue;
-        }
-        if (aliasSets && ids) {
-          // Typed-block arg locals are immutable aliases for the current block state temp.
-          aliases[id] = outs[i];
-          // A tail tee still leaves that block input on the operand stack for an immediate branch.
-          if (tee) pushes.push({ idx: id, value: getVar(id) });
-          continue;
-        }
-        let crossesControl = false;
-        const liveAfter = isLiveAfter(instructions, nextPos, id, () => (crossesControl = true));
-        const shouldSet = tee || (!isDeadVar(id) && liveAfter);
-        if (shouldSet) {
-          if (crossesControl && forceMutableOnControl) forcedMutable.add(id);
-          line += `${getSetVar(id, outs[i])}\n`;
-          live.push(id);
-        }
-        if (tee) pushes.push({ idx: id, value: getVar(id) });
-      }
-      return { line, idx: live, pushes };
-    };
-    const pushTail = (pushes: { idx: number; value: string }[]) => {
-      // Tail tee values must be pushed after control lines are flushed as control boundaries;
-      // otherwise the splitter can move branches outside the labels they target.
-      for (const p of pushes) {
-        stack.push(p.value);
-        stackArgs.add(p.idx);
-      }
-    };
-
     if (i.TAG === 'local.get') {
-      const id = Number(i.data);
-      stack.push(getVar(id));
-      stackArgs.add(id);
+      stack.push(`v${Number(i.data)}`);
     } else if (i.TAG === 'local.tee') {
       const id = Number(i.data);
       const value = stackPop(pos);
-      if (isDeadVar(id)) {
-        stack.push(value);
-        continue;
-      }
-      // local.set(); push(local.get)
-      flushStack(`${preserveStackRefs(id)}${getSetVar(id, value)}`, undefined, id, true);
-      stack.push(getVar(id));
+      preserveStackRefs(id);
+      lines.push(`v${id} = ${value};`);
+      stack.push(`v${id}`);
     } else if (i.TAG === 'local.set') {
       const id = Number(i.data);
       const value = stackPop(pos);
-      if (isDeadVar(id)) {
-        flushPending();
-        continue;
-      }
-      flushStack(`${preserveStackRefs(id)}${getSetVar(id, value)}`, undefined, id, true);
-    } else if (['br', 'br_if'].includes(i.TAG)) {
+      preserveStackRefs(id);
+      lines.push(`v${id} = ${value};`);
+    } else if (i.TAG === 'br' || i.TAG === 'br_if') {
       const cond = i.TAG === 'br_if' ? conditionValue(stackPop(pos)) : undefined;
       const target = blockStack[blockStack.length - 1 - Number(i.data)];
       if (!target) throw new Error('wrong br target');
       const jmp = `${target.kind === 'loop' ? 'continue' : 'break'} ${target.label};`;
-      let line = '';
-      const { op, stateVars } = target;
-      if (op.data !== 'void') {
-        const args: string[] = stack.slice(-op.data.inputs.length);
-        if (args.length !== op.data.inputs.length)
-          throw new Error('args.length !== op.data.inputs.length');
-        const saveState = saveStateVars(stateVars, args);
-        if (cond) {
-          line = `if (${cond}) {
-${saveState}${jmp}
-}`;
-        } else {
-          line = `${saveState}${jmp}`;
-        }
-        flushStack(line, i, undefined, true, true);
-        // if cond, then fallthrough stack (peek)
-      } else {
-        line = `${cond ? `if (${cond}) ` : ''}${jmp}`;
-        flushStack(line, i);
-      }
-    } else if (['block', 'loop'].includes(i.TAG)) {
+      lines.push(`${cond ? `if (${cond}) ` : ''}${jmp}`);
+    } else if (i.TAG === 'block' || i.TAG === 'loop') {
+      if (i.data !== 'void') throw new Error('non-void block/loop is not supported in JS backend');
+      if (stack.length) throw new Error('non empty stack at block/loop');
       const label = `L${labelIdx++}`;
-      let line = '';
-      const stateVars: number[] = [];
-      blockStack.push({ kind: i.TAG, label, op: i, stateVars });
-      const loopLine = `${label}: ${i.TAG === 'loop' ? 'for (;;)' : ''} {`;
-      if (i.data !== 'void') {
-        const args: string[] = [];
-        for (const _ of i.data.inputs) {
-          stateVars.push(lStateIdx++);
-          args.push(stackPop(pos));
-        }
-        args.reverse();
-        if (args.length) {
-          line += `let ${stateVars.map((i, j) => `s${i} = ${args[j]}`).join(', ')};\n`;
-        }
-        const outs = [];
-        for (const i of stateVars) outs.push(`s${i}`);
-        const { line: tailLine, idx, pushes } = eatTail(outs, false, i.hoist, true);
-        line += loopLine;
-        line += tailLine;
-        flushStack(line, i, idx);
-        pushTail(pushes);
-        continue;
-      } else if (!opts.jsStateArray && i.hoist?.length) {
-        const hoist = i.hoist.filter(
-          (id: number) => !(forcedMutable.has(id) && forcedDeclared.has(id))
-        );
-        for (const id of hoist) if (forcedMutable.has(id)) forcedDeclared.add(id);
-        // State-array mode writes these through array slots instead.
-        if (hoist.length) line += `let ${hoist.map((i: number) => `v${i}`).join(', ')}\n`;
-      }
-      line += loopLine;
-      flushStack(line, i);
+      blockStack.push({ kind: i.TAG, label });
+      lines.push(`${label}: ${i.TAG === 'loop' ? 'for (;;)' : ''} {`);
     } else if (i.TAG === 'call') {
       const argsArr: string[] = [];
       for (let k = 0; k < i.opts.inputsCnt; k++) argsArr.unshift(stackPop(pos));
+      flushMemStack();
       if (i.opts.outTypes.length === 0) {
-        flushStack(`${i.data}(${argsArr.join(', ')});`);
+        lines.push(`${i.data}(${argsArr.join(', ')});`);
       } else {
         const tmp = `r${maxCallIdx++}`;
-        let line = `const ${tmp} = ${i.data}(${argsArr.join(', ')});\n`;
-        // JS generation expects codegen-normalized call results: call followed by local.set tails.
-        // Now, those are weird and we need to mark everything that uses them
-        const outs = [];
-        if (i.opts.outTypes.length === 1) outs.push(tmp);
+        lines.push(`const ${tmp} = ${i.data}(${argsArr.join(', ')});`);
+        if (i.opts.outTypes.length === 1) stack.push(tmp);
         else
           for (let k = 0; k < i.opts.outTypes.length; k++)
-            outs.push(opts.jsOutObject && !i.opts.isImport ? `${tmp}.r${k}` : `${tmp}[${k}]`);
-        const { line: tailLine, idx, pushes } = eatTail(outs, true);
-        line += tailLine;
-        flushStack(line, undefined, idx);
-        pushTail(pushes);
+            stack.push(opts.jsOutObject && !i.opts.isImport ? `${tmp}.r${k}` : `${tmp}[${k}]`);
       }
     } else if (i.TAG === 'end') {
-      const target = blockStack[blockStack.length - 1];
+      const target = blockStack.pop();
       if (target) {
-        const { op, stateVars } = target;
-        const end = `${target.kind === 'loop' ? `break ${target.label};` : ''}}\n`;
-        if (op.data !== 'void') {
-          const args: string[] = [];
-          for (const _ of op.data.inputs) args.push(stackPop(pos));
-          args.reverse();
-          const saveState = saveStateVars(stateVars, args);
-          const outs = [];
-          for (let i of stateVars) outs.push(`s${i}`);
-          // `drop` tails mark identity results that do not need a result local after the block.
-          const { line: tailLine, idx, pushes } = eatTail(outs, false, op.hoist, true);
-          flushStack(`${saveState}${end}${tailLine}`, i, idx);
-          pushTail(pushes);
-          blockStack.pop();
-          continue;
-        } else {
-          if (stack.length) throw new Error('non empty stack');
-          flushStack(end, i);
-          blockStack.pop();
-          continue;
-        }
+        if (stack.length) throw new Error('non empty stack');
+        lines.push(`${target.kind === 'loop' ? `break ${target.label};` : ''}}`);
+        continue;
       }
-      const line =
+      const ret =
         stack.length === 1
-          ? retValue(0, stack.pop()!)
+          ? stack.pop()!
           : stack.length === 0
             ? ''
             : opts.jsOutObject
-              ? genObject(
-                  Object.fromEntries(Array.from(stack, (i, j) => [`r${j}`, retValue(j, i)]))
-                )
-              : `[${Array.from(stack, (i, j) => retValue(j, i)).join(', ')}]`;
+              ? genObject(Object.fromEntries(Array.from(stack, (v, k) => [`r${k}`, v])))
+              : `[${Array.from(stack).join(', ')}]`;
       stack.clear();
-      flushStack(`return ${line};`, i);
-      blockStack.pop();
+      lines.push(`return ${ret};`);
     } else {
       const line = processInstructions(i, stack, isLE, materializeMem);
       if (!line) continue; // pushed to stack
-      flushStack(line); // don't care about op here, non control!
+      flushMemStack();
+      lines.push(line);
     }
   }
   if (stack.length) throw new Error('non empty stack at the end');
-
-  // console.log('----------' + name);
-  // console.dir(collapseStack, { depth: null, maxArrayLength: null });
-  // console.dir(instructions, { depth: null, maxArrayLength: null });
-
-  let totalLength = 0;
-  const usedBy: Record<number, number[]> = {}; // var -> pos in collapseStack
-  for (let i = 0; i < collapseStack.length; i++) {
-    const item = collapseStack[i];
-    totalLength += item.line.length;
-    for (const a of item.args) {
-      if (!usedBy[a]) usedBy[a] = [];
-      usedBy[a].push(i);
-    }
-  }
-
-  type RegionInfo = {
-    pos: number; // start index in collapseStack
-    len: number; // number of items
-    size: number; // cumulative line length (or change to line count if you prefer)
-    args: number[]; // sorted unique local ids (inputs to part)
-    outputs: number[]; // sorted unique local ids (outs that are used outside region)
-  };
-  // computes args/outputs like mergeRegion (no codegen), indexing via i=0..len-1 → pos+i
-  function computeRegionMeta(pos: number, len: number): RegionInfo {
-    let size = 0;
-    const inputs = new Set<number>();
-    const outputs = new Set<number>();
-    const provided = new Set<number>();
-    for (let i = 0; i < len; i++) {
-      const it = collapseStack[pos + i];
-      size += it.line.length;
-      // A variable written later in the helper is still an input if this region reads it first.
-      for (const a of it.args) if (!provided.has(a)) inputs.add(a);
-      for (const p of it.provides) outputs.add(p);
-      for (const p of it.provides) provided.add(p);
-    }
-    // keep only outputs that are used outside the region
-    for (const o of outputs) {
-      const uses = usedBy[o] || [];
-      let usedOutside = false;
-      for (const u of uses) {
-        if (u < pos || u >= pos + len) {
-          usedOutside = true;
-          break;
-        }
-      }
-      if (!usedOutside) outputs.delete(o);
-    }
-    return {
-      pos,
-      len,
-      size,
-      args: Array.from(inputs).sort((a, b) => a - b),
-      outputs: Array.from(outputs).sort((a, b) => a - b),
-    };
-  }
-  let partIdx = 0;
-  let splitTmpIdx = 0;
-
-  // PRECOMPUTE once inside generateInstructions, before emitRegion():
-  // maps local id -> first provide index in collapseStack (global)
-  const firstProvidePos: Record<number, number> = {};
-  for (let p = 0; p < collapseStack.length; p++) {
-    for (const v of collapseStack[p].provides) {
-      if (firstProvidePos[v] === undefined) firstProvidePos[v] = p;
-    }
-  }
-  function emitRegion(pos: number, len: number): { res: string[]; call: string } {
-    type Chunk = { start: number; len: number; size: number; lines: string };
-    const helperLine = (it: (typeof collapseStack)[number], stateArray = false) => {
-      let line = it.line;
-      for (const a of it.args) {
-        const alias = it.aliases[a];
-        // Split helpers are top-level functions; rewrite only captured block-state aliases.
-        // A broad vN rewrite would corrupt user function names like an import named `v1`.
-        if (/^s\d+$/.test(alias))
-          line = replaceName(line, alias, stateArray ? `${vName}[${a}]` : `v${a}`);
-      }
-      return line;
-    };
-    const declareAssigned = (lines: string, params: number[]) => {
-      const declared = new Set(params);
-      return lines
-        .split('\n')
-        .map((line) => {
-          const decl = line.match(/^(?:const|let) v(\d+)\b/);
-          if (decl) {
-            const id = Number(decl[1]);
-            // Split params share helper scope with generated locals; assigning keeps wasm-local semantics.
-            if (declared.has(id)) return line.replace(/^(?:const|let) /, '');
-            declared.add(id);
-            return line;
-          }
-          const set = line.match(/^v(\d+) = /);
-          if (!set || declared.has(Number(set[1]))) return line;
-          declared.add(Number(set[1]));
-          return `let ${line}`;
-        })
-        .join('\n');
-    };
-
-    // 1) chunking (unchanged)
-    const chunks: Chunk[] = [];
-    let start = pos,
-      left = len;
-    while (left > 0) {
-      let chunkLen = 0,
-        chunkSize = 0;
-      for (; chunkLen < left; chunkLen++) {
-        const it = collapseStack[start + chunkLen];
-        if (it.op) throw new Error('cannot collapse: control');
-        const nextSize = chunkSize + it.line.length;
-        if (nextSize > LIMIT && chunkLen > 0) break;
-        chunkSize = nextSize;
-        if (chunkLen === 0 && chunkSize > LIMIT) break;
-      }
-      if (chunkLen === 0) chunkLen = 1;
-
-      let lines = '';
-      for (let i = 0; i < chunkLen; i++)
-        lines += helperLine(collapseStack[start + i], opts.jsStateArray) + '\n';
-      chunks.push({ start, len: chunkLen, size: chunkSize, lines });
-
-      start += chunkLen;
-      left -= chunkLen;
-    }
-
-    // Region meta used only in locals mode
-    const regionMeta = computeRegionMeta(pos, len);
-    const regionOuts = regionMeta.outputs;
-
-    const parts: string[] = [];
-    // Helper names share top-level scope with user functions/imports; keep them in the reserved namespace.
-    const names: string[] = chunks.map(() => `__awasm_${name}_part${partIdx++}`);
-
-    if (opts.jsStateArray) {
-      // ---- STATE ARRAY MODE ----
-      // No params, no returns; mutate V[] and tail-call next
-      for (let k = chunks.length - 1; k >= 0; k--) {
-        const cur = chunks[k];
-        const next = k < chunks.length - 1 ? names[k + 1] : null;
-        const tail = next ? `return ${next}();` : `return;`;
-        parts.push(
-          `function ${names[k]}(){
-${cur.lines}${tail}
-}`
-        );
-      }
-      // Main call: no args, no destructuring
-      return { res: parts, call: `${names[0]}();` };
-    }
-
-    // ---- LOCALS MODE ----
-    // We need params/returns. Compute suffix/carry params as before.
-    const endPos = pos + len;
-    const suffixArgs: number[][] = [];
-    const carried: number[][] = [];
-    const params: number[][] = [];
-    const providedAt: Record<number, number> = {};
-    for (let p = pos; p < endPos; p++)
-      for (const id of collapseStack[p].provides)
-        if (providedAt[id] === undefined) providedAt[id] = p;
-    const linesParamAction = (lines: string, id: number) => {
-      const name = `v${id}`;
-      for (const line of lines.split('\n')) {
-        const decl = line.match(/^(?:const|let) v(\d+)\b/);
-        const set = line.match(/^v(\d+) = /);
-        const writes = Number((decl || set)?.[1]) === id;
-        const rhs = writes ? line.slice(line.indexOf('=') + 1) : line;
-        if (hasName(rhs, name)) return true;
-        // Collapse metadata is per item; a tee item can declare vN then use it later in the same item.
-        if (writes) return false;
-      }
-      return undefined;
-    };
-    const suffixNeedsParam = (startChunk: number, id: number) => {
-      for (let k = startChunk; k < chunks.length; k++) {
-        const action = linesParamAction(chunks[k].lines, id);
-        if (action !== undefined) return action;
-      }
-      return true;
-    };
-
-    for (let k = 0; k < chunks.length; k++) {
-      const s = chunks[k].start;
-      const sufMeta = computeRegionMeta(s, endPos - s);
-      suffixArgs[k] = sufMeta.args;
-
-      const carry: number[] = [];
-      for (const o of regionOuts) {
-        // Outputs can be pre-existing locals that are reassigned inside this split region.
-        if (providedAt[o] < s) carry.push(o);
-      }
-      carried[k] = Array.from(new Set(carry)).sort((a, b) => a - b);
-    }
-    for (let k = 0; k < chunks.length; k++) {
-      const set = new Set<number>();
-      for (const a of suffixArgs[k]) if (suffixNeedsParam(k, a)) set.add(a);
-      for (const c of carried[k]) if (suffixNeedsParam(k, c)) set.add(c);
-      params[k] = Array.from(set).sort((a, b) => a - b);
-    }
-
-    // Emit param-ful parts; identifiers are v${id} here (locals mode only)
-    for (let k = chunks.length - 1; k >= 0; k--) {
-      const cur = chunks[k];
-      const paramsIdList = params[k].map((id) => `v${id}`).join(', ');
-      let ret: string;
-      if (k < chunks.length - 1) {
-        const nextArgsExpr = params[k + 1].map((id) => `v${id}`).join(', ');
-        ret = `return ${names[k + 1]}(${nextArgsExpr});`;
-      } else {
-        const outsObj = regionOuts
-          .map((id) => (getVar(id) === `v${id}` ? `v${id}` : `v${id}: ${getVar(id)}`))
-          .join(', ');
-        ret = regionOuts.length ? `return {${outsObj}};` : `return;`;
-      }
-      const lines = declareAssigned(cur.lines, params[k]);
-      parts.push(
-        `function ${names[k]}(${paramsIdList}){
-${lines}${ret}
-}`
-      );
-    }
-
-    // Main call: destructure identifiers (v${id}) and pass expression args (getVar)
-    const callArgsExpr = params[0].map(getVar).join(', ');
-    const finalOutsBind = regionOuts.map((id) => `v${id}`).join(', ');
-    const callExpr = `${names[0]}(${callArgsExpr})`;
-    let call = `${callExpr};`;
-    if (regionOuts.length) {
-      const oldOuts = regionOuts.filter((id) => firstProvidePos[id] < pos);
-      const newOuts = regionOuts.filter((id) => firstProvidePos[id] >= pos);
-      const decl = newOuts.some((id) => varMutable.has(String(id)) || forcedMutable.has(id))
-        ? 'let'
-        : 'const';
-      if (!oldOuts.length) call = `${decl} {${finalOutsBind}} = ${callExpr};`;
-      else if (!newOuts.length) call = `({${finalOutsBind}} = ${callExpr});`;
-      else {
-        const tmp = `__awasm_split${splitTmpIdx++}`;
-        call = [
-          `const ${tmp} = ${callExpr};`,
-          `${decl} {${newOuts.map((id) => `v${id}`).join(', ')}} = ${tmp};`,
-          `({${oldOuts.map((id) => `v${id}`).join(', ')}} = ${tmp});`,
-        ].join('\n');
-      }
-    }
-
-    return { res: parts, call };
-  }
-  function mergeRegion(region: any[], pos: number) {
-    if (region[0] !== collapseStack[pos]) throw new Error('wrong pos');
-    return emitRegion(pos, region.length);
-  }
-  const parts: string[] = [];
-  function buildBigRegions(): RegionInfo[] {
-    const regions: RegionInfo[] = [];
-    let curPos = -1; // start index of open region, -1 means none
-    let curLen = 0; // length of open region
-    const finalize = () => {
-      if (curPos < 0 || curLen <= 0) return undefined;
-      regions.push(computeRegionMeta(curPos, curLen));
-      curPos = -1;
-      curLen = 0;
-    };
-    for (let i = 0; i < collapseStack.length; i++) {
-      const it = collapseStack[i];
-      // control boundary → close any open region and skip control item
-      if (it.op) {
-        finalize();
-        continue;
-      }
-      // start new region if needed
-      if (curPos < 0) {
-        curPos = i;
-        curLen = 0;
-      }
-      // safe to grow
-      curLen++;
-      continue;
-    }
-    // tail
-    finalize();
-    return regions;
-  }
-  if (totalLength > LIMIT) {
-    const regions = buildBigRegions();
-    for (let i = regions.length - 1; i >= 0; i--) {
-      const r = regions[i];
-      if (r.size < LIMIT) continue;
-      const region = collapseStack.slice(r.pos, r.pos + r.len);
-      const merged = mergeRegion(region, r.pos);
-      parts.push(...merged.res); // now an array (sub-parts possible)
-      collapseStack.splice(r.pos, r.len, { line: merged.call } as any);
-    }
-  }
-
-  let stateOuter = '',
-    stateInit = '';
-  if (opts.jsStateArray) {
-    let locals = inputs.length;
-    for (const { count } of fn.locals) locals += count;
-    const hasBigInt = stateTypes.some((i) => i === 'i64');
-    // Int32Array preserves signed i32 reads; Float64Array keeps mixed numeric state exact;
-    // plain arrays are required when i64 BigInt values participate in JS state.
-    const stateCtor = stateTypes.every((i) => i === 'i32')
-      ? 'Int32Array'
-      : stateTypes.every((i) => i === 'f32')
-        ? 'Float32Array'
-        : 'Float64Array';
-    // Hoist a unique buffer per generated function.
-    stateOuter = hasBigInt
-      ? `const ${vName} = [${stateTypes.map((t) => (t === 'i64' ? '0n' : '0')).join(', ')}];`
-      : `const ${vName} = new ${stateCtor}(${locals});`;
-    // Alias to V inside, then seed params each call
-    const init = inputs.map((n: string, i: number) => {
-      return `${vName}[${i}] = ${stateValue(i, n)};`;
-    });
-    stateInit = init.join('\n');
-  }
-  const res = `
-${parts.join('\n')}
-${stateOuter}
-function ${name}(${inputs.join(', ')}) {
-    ${stateInit}
-    ${collapseStack.map((i) => i.line).join('\n')}
-}`;
-  // console.log('------ INPUT --------');
-  // console.dir(instructions, { depth: null });
-  // console.log('----- GENERATED -----');
-  // console.log(res);
-  // console.log('---------------------');
-  return hoistCommonStateJumps(res);
+  return `function ${name}(${inputs.join(', ')}) {\n${lines.join('\n')}\n}`;
 }
 
 /**
@@ -1480,7 +800,7 @@ NaN Number Object SharedArrayBuffer Uint8Array Uint16Array Uint32Array WebAssemb
 _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
   );
   const unsafeFnName = (name: string) =>
-    !ident.test(name) || reservedFnNames.has(name) || /^(?:[vrs]\d+|SV\d+|__awasm_)/.test(name);
+    !ident.test(name) || reservedFnNames.has(name) || /^(?:[vr]\d+|__awasm_)/.test(name);
   const usedFnNames = new Set<string>();
   const jsFnNames: Record<string, string> = {};
   let nextFnName = 0;
@@ -1500,12 +820,9 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
         : i
     ),
   });
-  // State-array names are per generated module; process-global counters
-  // make repeated builds drift.
-  let stateArrayIdx = 0;
   const fnBody = mod.functions
     .filter((f) => !f.import)
-    .map((fn) => generateInstructions(fixInstructions(fn), opts, true, stateArrayIdx++))
+    .map((fn) => generateInstructions(fixInstructions(fn), opts, true))
     .join('\n');
   const data: { offset: number; bytes: Uint8Array }[] = [];
   if (mod.data !== undefined) {
