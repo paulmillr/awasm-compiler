@@ -92,18 +92,9 @@ const constKey = (value: any): string | undefined => {
   if (utils.isBytes(value)) return `bytes:${Array.from(value).join(',')}`;
   return undefined;
 };
-const nonReusableOps = new Set([
-  'arg',
-  'nodeOutput',
-  'virtual',
-  'call',
-  'load',
-  'store',
-  'fill',
-  'copy',
-  'br',
-  'br_if',
-]);
+const memoryAndControlOps = ['call', 'load', 'store', 'checkBounds', 'fill', 'copy', 'br', 'br_if'];
+const nonReusableOps = new Set(['arg', 'nodeOutput', 'virtual', ...memoryAndControlOps]);
+const optimizerLeaves = new Set(['arg', 'const', ...memoryAndControlOps]);
 const reusableOp = (op: string) => !nonReusableOps.has(op) && !op.startsWith('atomic');
 const commutativeIntOp = (op: string) => types.opsVariadic.has(op) || op === 'eq' || op === 'ne';
 // CSE keys only need a deterministic operand order; numeric path ordering burns time decoding.
@@ -642,7 +633,7 @@ function loweringUtils(
 
   function mapBlocks(): FnOp | undefined {
     let changed = false;
-    if (isOp(node, 'store', 'load', 'call', 'fill', 'copy', 'br', 'br_if')) {
+    if (node.kind === 'op' && memoryAndControlOps.includes(node.op)) {
       const { changed: changedWeak, res } = mapPrevChanged(node.opts.weak || []);
       if (changedWeak) {
         node.opts.weak = res.map((i) => fn.ops.weak(i));
@@ -1905,7 +1896,7 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
     seen.add(node);
     let res = false;
     if (node.op === 'select') res = true;
-    else if (!isOp(node, 'arg', 'const', 'load', 'store', 'call', 'fill', 'copy', 'br', 'br_if')) {
+    else if (!optimizerLeaves.has(node.op)) {
       // Profiled Noble target builds spend most optimizer time re-walking this predicate.
       // The graph version keeps the cache local to a stable rewrite snapshot.
       res = node.args.some((idx) => dependsOnSelect(fn.byIdx(idx), seen));
@@ -2109,7 +2100,7 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
       const cond = truthy32(args[2]);
       if (cond) return fn.op(node.type, node.op, [args[0], args[1], cond], node.opts);
     }
-    if (isOp(node, 'load', 'store', 'const', 'arg', 'fill', 'copy', 'call', 'br_if', 'br')) return;
+    if (optimizerLeaves.has(node.op)) return;
     if (isOp(node, 'virtualPairs', 'virtualPairsArg', 'virtualMask')) return;
     if (node.op.includes('atomic')) return;
     const allBigConst = types.BigIntScalarType.has(node.type) && args.every(isConst);

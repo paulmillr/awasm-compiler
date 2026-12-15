@@ -195,6 +195,8 @@ const cacheableConstructionKey = (op: string, opts: Opts) =>
   op !== 'load' && (op === 'const' || emptyObject(opts));
 /** Compiler options controlling rewrites and code generation flavors. */
 export type CompilerOpts = Flags & {
+  /** Debug generated memory accesses against their allocated segments. */
+  checkBounds?: boolean;
   lowerU64?: boolean;
   lowerSIMD?: boolean;
   lowerSmallInt?: boolean;
@@ -2017,6 +2019,11 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         if (opts.wasmBlockType) for (let i = 0; i < len; i++) ops.push({ TAG: 'drop' });
       }
       isVoid = true;
+    } else if (isOp(n, 'checkBounds')) {
+      if (opts.lowerWasm)
+        ops.push({ TAG: 'if', data: 'void' }, { TAG: 'unreachable' }, { TAG: 'end' });
+      else ops.push({ TAG: 'checkBounds', data: n.opts.name });
+      isVoid = true;
     } else if (isOp(n, 'fill')) {
       ops.push({ TAG: 'memory.fill', data: 0 });
       isVoid = true;
@@ -2648,9 +2655,11 @@ function checkFn(fn: ModuleGraph, final = false) {
       return;
     }
     if (node.op.includes('atomic')) checkStore(node, idx, node.opts.name);
-    if (!['load', 'store', 'call', 'fill', 'copy', 'br', 'br_if'].includes(node.op)) return;
+    if (!['load', 'store', 'call', 'checkBounds', 'fill', 'copy', 'br', 'br_if'].includes(node.op))
+      return;
     if (node.op === 'load') checkLoad(node, idx, node.opts.name);
-    else if (['store', 'fill'].includes(node.op)) checkStore(node, idx, node.opts.name);
+    else if (['store', 'fill', 'checkBounds'].includes(node.op))
+      checkStore(node, idx, node.opts.name);
     else if (['call', 'br', 'br_if'].includes(node.op)) {
       for (const k in as(fn.ops.root, 'module').memory) checkStore(node, idx, k);
     } else if (node.op === 'copy') {
