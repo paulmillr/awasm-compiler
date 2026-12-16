@@ -575,7 +575,6 @@ describe('WASM', () => {
     for (const inst of [
       js.exec(js.wrapModule(def, js.wrapWASM(def, bytes), {})),
       js.exec(js.wrapModule(def, js.createJS(def), {})),
-      js.exec(js.wrapModule(def, js.createJS(def, {}, { wasmAsHex: true }), {})),
     ]) {
       deepStrictEqual(inst.memory.subarray(0, 4), payloadA);
       deepStrictEqual(inst.memory.subarray(16, 21), payloadB);

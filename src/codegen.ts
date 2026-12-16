@@ -204,8 +204,6 @@ export type CompilerOpts = Flags & {
 
   reuseModule?: boolean; // Cache module at instantiation for re-use
   importMemory?: boolean;
-  noMaximumLimit?: boolean;
-  wasmAsHex?: boolean; // Use hex template literal instead of base64+atob for embedded wasm
   // JS only (emitter)
   jsOutObject?: boolean;
 
@@ -861,7 +859,6 @@ export class ModuleGraph {
     };
     if (opts.lowerU64Arg) curRewrites.lowerU64Arg = getRewrite(rewrites.lowerU64Arg);
     // Should be before anything
-    curRewrites.lowerVirtualSIMDMask = getRewrite(rewrites.lowerVirtualSIMDMask);
     curRewrites.lowerVirtualSIMDPairs = getRewrite(rewrites.lowerVirtualSIMDPairs);
     curRewrites.lowerBigIntSIMD = getRewrite(rewrites.lowerBigIntSIMD);
     // NOTE: we are adding optimize after each step since it may catch stuff that would be harder to catch after lowering
@@ -1246,8 +1243,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         maxSizeAlign !== undefined ? maxSizeAlign : 4,
         maxTypeAlign !== undefined ? maxTypeAlign : 4
       );
-      if (types.SIMDType.has(n.type) && n.opts.zeroLoad)
-        maxAlign = utils.wasmAlign(n.opts.zeroLoad / 8);
       if (types.SIMDType.has(n.type) && n.opts.splatLoad)
         maxAlign = utils.wasmAlign(n.opts.splatLoad / 8);
       const isAtomic = n.op.startsWith('atomic');
@@ -1458,8 +1453,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           else if (n.type === 'u64' && n.opts.size === 16) tag = 'i64.load16_u';
           else if (n.type === 'i64' && n.opts.size === 32) tag = 'i64.load32_s';
           else if (n.type === 'u64' && n.opts.size === 32) tag = 'i64.load32_u';
-          else if (isVec && n.opts.zeroLoad === 32) tag = 'v128.load32_zero';
-          else if (isVec && n.opts.zeroLoad === 64) tag = 'v128.load64_zero';
           else if (isVec && n.opts.splatLoad) tag = `v128.load${n.opts.splatLoad}_splat`;
           else if (n.opts.size !== undefined)
             throw new Error(`unknown size load: ${n.opts.size} (${n.type})`);
@@ -2362,7 +2355,7 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
       size: memPos,
       export: true,
       import: opts.importMemory || opts.useThreads,
-      maximum: opts.noMaximumLimit && !opts.useThreads ? undefined : memPos,
+      maximum: memPos,
       shared: opts.useThreads,
     },
     ...(data.length ? { data } : {}),

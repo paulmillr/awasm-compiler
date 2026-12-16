@@ -139,40 +139,6 @@ return { ..._exports, memory, segments };`
       data_chunks: [new Uint8Array(100)],
     });
   });
-  it('wrapWASM wasmAsHex', () => {
-    const def = {
-      memory: { size: 1024, export: true },
-      functions: [
-        {
-          name: 'add',
-          inputs: ['i32', 'i32'],
-          outputs: ['i32'],
-          export: true,
-          locals: [],
-          instructions: [
-            { TAG: 'local.get', data: 0n },
-            { TAG: 'local.get', data: 1n },
-            { TAG: 'i32.add', data: undefined },
-            { TAG: 'end', data: undefined },
-          ],
-        },
-      ],
-    };
-    const code = wasm.createWasm(def);
-    const raw = js.wrapWASM(def, code, {}, { wasmAsHex: true });
-    deepStrictEqual(raw.includes('atob('), false);
-    deepStrictEqual(raw.includes('00 61 73 6d'), true);
-    deepStrictEqual(raw.includes('Uint8Array.from(\n`\n'), true);
-    deepStrictEqual(raw.includes('\n`\n  .match(/[0-9a-f]{2}/g),\n'), true);
-    const start = raw.indexOf('`\n');
-    const end = raw.indexOf('\n`\n  .match(/[0-9a-f]{2}/g),\n');
-    deepStrictEqual(start >= 0, true);
-    deepStrictEqual(end > start, true);
-    const lines = raw.slice(start + 2, end).split('\n');
-    for (const line of lines) deepStrictEqual(line.length > 0 && line.length <= 100, true);
-    const mod = js.exec(js.wrapModule(def, raw, {}));
-    deepStrictEqual(mod.add(1, 2), 3);
-  });
   it('freeze option freezes segment chunk arrays', () => {
     const def = { memory: { size: 32, export: true }, functions: [] };
     const segments = {
