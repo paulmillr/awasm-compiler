@@ -532,7 +532,8 @@ describe('Optimizer target tests', () => {
       generated.raw,
       `
 const _importsEmbed = {env: {}};
-_imports = {..._importsEmbed,..._imports, env: {..._importsEmbed.env, ..._imports.env}};
+_imports = {..._importsEmbed, ..._imports};
+for (const k in _importsEmbed) _imports[k] = {..._importsEmbed[k], ...(_imports[k] || {})};
 
 
 const __buf = new ArrayBuffer(0);
@@ -540,7 +541,7 @@ if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');
 
 function run(v0) {
 let v1 = 0;
-v1 = ((1 + v0) | 0);
+v1 = ((v0 + 1) | 0);
 return ((v1 + v1) | 0);
 }
 const instance = { exports: {run, memory: { buffer: __buf }}};

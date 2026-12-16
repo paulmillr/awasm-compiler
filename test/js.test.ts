@@ -184,7 +184,7 @@ return { ..._exports, memory, segments };`
       },
     };
     const code = 'const instance = { exports: { memory: { buffer: new ArrayBuffer(32) } } };';
-    const wrapped = js.wrapModule(def as any, code, segments as any, {}, { freeze: true });
+    const wrapped = js.wrapModule(def as any, code, segments as any, {}, {});
     deepStrictEqual(
       wrapped.raw.split('\n').filter((line) => line.includes('data_chunks')),
       [

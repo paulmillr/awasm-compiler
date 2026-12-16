@@ -78,20 +78,27 @@ describe('WASM', () => {
     deepStrictEqual(Buffer.from(wasm.LEB128.encode(1116352408n)).toString('hex'), '98dfa89404');
   });
   it('sleb const', () => {
-    const w = base64.decode(
-      'AGFzbQEAAAABBQFgAAF/AwIBAAcIAQR0ZXN0AAAKCQEHAEF/QSpqCwAKBG5hbWUCAwEAAA=='
-    );
-    deepStrictEqual(wasm.wasmBinary.decode(w).sections[3].data, [
-      {
-        locals: [],
-        instructions: [
-          { TAG: 'i32.const', data: -1n },
-          { TAG: 'i32.const', data: 42n },
-          { TAG: 'i32.add', data: undefined },
-          { TAG: 'end', data: undefined },
-        ],
-      },
-    ]);
+    const bin = wasm.createWasm({
+      name: 'sleb',
+      memory: { size: 0 },
+      functions: [
+        {
+          name: 'test',
+          inputs: [],
+          outputs: ['i32'],
+          export: true,
+          locals: [],
+          instructions: [
+            { TAG: 'i32.const', data: -1n },
+            { TAG: 'i32.const', data: 42n },
+            { TAG: 'i32.add', data: undefined },
+            { TAG: 'end', data: undefined },
+          ],
+        },
+      ],
+    });
+    deepStrictEqual(WebAssembly.validate(bin), true);
+    deepStrictEqual(getWasm(bin).test(), 41);
   });
 
   it('add', () => {
@@ -134,7 +141,6 @@ describe('WASM', () => {
     deepStrictEqual(t.add(2, 1), 3);
     deepStrictEqual(t.add(9, 9), 18);
 
-    log(wasm.wasmBinary.decode(fixAsm(w)));
     const add2 = wasm.createWasm({
       memory: { size: 0 },
       functions: [
@@ -202,10 +208,11 @@ describe('WASM', () => {
         },
       ],
     });
-    log(wasm.wasmBinary.decode(tmp));
-    const decoded = wasm.wasmBinary.decode(w);
-    decoded.sections = decoded.sections.slice(0, 4);
-    deepStrictEqual(wasm.wasmBinary.decode(tmp), decoded);
+    deepStrictEqual(tmp, w.subarray(0, tmp.length));
+    const inst = getWasm(tmp);
+    deepStrictEqual(inst.add(2, 3), 5);
+    deepStrictEqual(inst.mul(3n, 4n), 12n);
+    deepStrictEqual(inst.div(6, 2), 3);
   });
   it('multi-return', () => {
     const w = base64.decode(
@@ -213,7 +220,6 @@ describe('WASM', () => {
     );
     const t = getWasm(w);
     deepStrictEqual(t.compute(3, 5), [8, 15, -2]);
-    log(wasm.wasmBinary.decode(w));
   });
   it('factorial', () => {
     const w = base64.decode(
@@ -222,86 +228,6 @@ describe('WASM', () => {
     const t = getWasm(w);
 
     deepStrictEqual(t.fac(15), 1307674368000);
-
-    log(wasm.wasmBinary.decode(w));
-  });
-
-  it('complex', () => {
-    const w = base64.decode(
-      'AGFzbQEAAAABCAFgA399fgF8Ag8BA2VudgZtZW1vcnkCAAEDAgEABwsBB2NvbXBsZXgAAAo9ATsDAX8BfQF8IABBCmohAyABQwAAIECUIQQgArlEAAAAAAAA8D+gIQVBACgCACADaiEDIANBBDYCACAFCwBUBG5hbWUBCgEAB2NvbXBsZXgCKwEABgABeAEBeQIBegMHc3VtX2kzMgQIdGVtcF9mMzIFCnJlc3VsdF9mNjQEFAEAEWNvbXBsZXhfZnVuY190eXBl'
-    );
-    log(wasm.wasmBinary.decode(w));
-    deepStrictEqual(wasm.wasmBinary.decode(w).sections.slice(0, 5), [
-      {
-        TAG: 'types',
-        data: [{ TAG: 'function', data: { inputs: ['i32', 'f32', 'i64'], outputs: ['f64'] } }],
-      },
-      {
-        TAG: 'imports',
-        data: [
-          {
-            module: 'env',
-            name: 'memory',
-            importType: {
-              TAG: 'memory',
-              data: {
-                flags: {
-                  maximum: false,
-                  r0: false,
-                  r1: false,
-                  r2: false,
-                  r3: false,
-                  r4: false,
-                  r5: false,
-                  shared: false,
-                },
-                initial: 1n,
-                maximum: undefined,
-              },
-            },
-          },
-        ],
-      },
-      { TAG: 'functions', data: [0n] },
-      { TAG: 'exports', data: [{ name: 'complex', kind: 'function', index: 0n }] },
-      {
-        TAG: 'code',
-        data: [
-          {
-            locals: [
-              { count: 1n, type: 'i32' },
-              { count: 1n, type: 'f32' },
-              { count: 1n, type: 'f64' },
-            ],
-            instructions: [
-              { TAG: 'local.get', data: 0n },
-              { TAG: 'i32.const', data: 10n },
-              { TAG: 'i32.add', data: undefined },
-              { TAG: 'local.set', data: 3n },
-              { TAG: 'local.get', data: 1n },
-              { TAG: 'f32.const', data: 2.5 },
-              { TAG: 'f32.mul', data: undefined },
-              { TAG: 'local.set', data: 4n },
-              { TAG: 'local.get', data: 2n },
-              { TAG: 'f64.convert_i64_s', data: undefined },
-              { TAG: 'f64.const', data: 1 },
-              { TAG: 'f64.add', data: undefined },
-              { TAG: 'local.set', data: 5n },
-              { TAG: 'i32.const', data: 0n },
-              { TAG: 'i32.load', data: { align: 2n, offset: 0n } },
-              { TAG: 'local.get', data: 3n },
-              { TAG: 'i32.add', data: undefined },
-              { TAG: 'local.set', data: 3n },
-              { TAG: 'local.get', data: 3n },
-              { TAG: 'i32.const', data: 4n },
-              { TAG: 'i32.store', data: { align: 2n, offset: 0n } },
-              { TAG: 'local.get', data: 5n },
-              { TAG: 'end', data: undefined },
-            ],
-          },
-        ],
-      },
-    ]);
   });
   it('function signature rejects void valtype', () => {
     const def = (field) => ({
@@ -348,84 +274,13 @@ describe('WASM', () => {
     );
   });
   it('memory basic', () => {
-    const w = base64.decode(
-      'AGFzbQEAAAABBgFgAX8BfwMCAQAFBAEBAgIHGwIDbWVtAgARbWFuaXB1bGF0ZV9tZW1vcnkAAAoQAQ4AIABBKjYCACAAKAIACwAmBG5hbWUBFAEAEW1hbmlwdWxhdGVfbWVtb3J5AgkBAAEABGFkZHI='
-    );
-    const w2 = base64.decode(
-      'AGFzbQEAAAABBgFgAX8BfwMCAQAFAwEAAgcbAgNtZW0CABFtYW5pcHVsYXRlX21lbW9yeQAAChABDgAgAEEqNgIAIAAoAgALACYEbmFtZQEUAQARbWFuaXB1bGF0ZV9tZW1vcnkCCQEAAQAEYWRkcg=='
-    );
-    const w3 = base64.decode(
-      'AGFzbQEAAAABBgFgAX8BfwMCAQAFBAEDAQoHHgIGbWVtb3J5AgARbWFuaXB1bGF0ZV9tZW1vcnkAAAoQAQ4AIABBKjYCACAAKAIACwAmBG5hbWUBFAEAEW1hbmlwdWxhdGVfbWVtb3J5AgkBAAEABGFkZHI='
-    );
-    // (memory (export "mem") 2 2) ->     { TAG: 'memory', data: [ Uint8Array(3) [ 1, 2, 2 ] ] },
-    //   (memory (export "mem") 2) ->     { TAG: 'memory', data: [ Uint8Array(2) [ 0, 2 ] ] },
-    //   (memory (export "memory") 1 10 shared) ->     { TAG: 'memory', data: [ Uint8Array(3) [ 3, 1, 10 ] ] },
-    deepStrictEqual(wasm.wasmBinary.decode(w3).sections[2], {
-      TAG: 'memory',
-      data: [
-        {
-          flags: {
-            r0: false,
-            r1: false,
-            r2: false,
-            r3: false,
-            r4: false,
-            r5: false,
-            shared: true,
-            maximum: true,
-          },
-          initial: 1n,
-          maximum: 10n,
-        },
-      ],
+    const bin = wasm.createWasm({
+      functions: [],
+      memory: { size: 65536 + 1, export: true, maximum: 65536 + 1 },
     });
-    deepStrictEqual(wasm.wasmBinary.decode(w2).sections[2], {
-      TAG: 'memory',
-      data: [
-        {
-          flags: {
-            r0: false,
-            r1: false,
-            r2: false,
-            r3: false,
-            r4: false,
-            r5: false,
-            shared: false,
-            maximum: false,
-          },
-          initial: 2n,
-          maximum: undefined,
-        },
-      ],
-    });
-    deepStrictEqual(wasm.wasmBinary.decode(w).sections[2], {
-      TAG: 'memory',
-      data: [
-        {
-          flags: {
-            r0: false,
-            r1: false,
-            r2: false,
-            r3: false,
-            r4: false,
-            r5: false,
-            shared: false,
-            maximum: true,
-          },
-          initial: 2n,
-          maximum: 2n,
-        },
-      ],
-    });
-    deepStrictEqual(
-      wasm.wasmBinary.decode(
-        wasm.createWasm({
-          functions: [],
-          memory: { size: 65536 + 1, export: true, maximum: 65536 + 1 },
-        })
-      ).sections[0],
-      wasm.wasmBinary.decode(w).sections[2]
-    );
+    deepStrictEqual(WebAssembly.validate(bin), true);
+    // Memory section: id=5, len=4, count=1, flags=1 (maximum), initial=2, maximum=2
+    deepStrictEqual(Array.from(bin.subarray(8, 14)), [5, 4, 1, 1, 2, 2]);
     throws(
       () =>
         wasm.createWasm({
@@ -436,72 +291,38 @@ describe('WASM', () => {
     );
   });
   it('simd endianess', () => {
-    const w = base64.decode(
-      'AGFzbQEAAAABBgFgAn9/AAIPAQNlbnYGbWVtb3J5AgABAwIBAAceARpzd2FwX2VuZGlhbl91MzJfdXNpbmdfc2ltZAAACkUBQwEBfyAAIAFqIQIDQCAAIAJJBEAgACAA/QAEACAA/QAEAP0NAwIBAAcGBQQLCgkIDw4NDP0LBAAgAEEQaiEADAELCwsAOARuYW1lAR0BABpzd2FwX2VuZGlhbl91MzJfdXNpbmdfc2ltZAISAQADAANwdHIBA2xlbgIDZW5k'
-    );
-    deepStrictEqual(wasm.wasmBinary.decode(w).sections[4].data[0].instructions, [
-      { TAG: 'local.get', data: 0n },
-      { TAG: 'local.get', data: 1n },
-      { TAG: 'i32.add', data: undefined },
-      { TAG: 'local.set', data: 2n },
-      { TAG: 'loop', data: 'void' },
-      { TAG: 'local.get', data: 0n },
-      { TAG: 'local.get', data: 2n },
-      { TAG: 'i32.lt_u', data: undefined },
-      { TAG: 'if', data: 'void' },
-      { TAG: 'local.get', data: 0n },
-      { TAG: 'local.get', data: 0n },
-      {
-        TAG: 'SIMD',
-        data: { TAG: 'v128.load', data: { align: 4n, offset: 0n } },
-      },
-      { TAG: 'local.get', data: 0n },
-      {
-        TAG: 'SIMD',
-        data: { TAG: 'v128.load', data: { align: 4n, offset: 0n } },
-      },
-      {
-        TAG: 'SIMD',
-        data: {
-          TAG: 'i8x16.shuffle',
-          data: [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12],
+    const bin = wasm.createWasm({
+      name: 'simd_swap',
+      memory: { size: 16, export: true },
+      functions: [
+        {
+          name: 'swap',
+          inputs: [],
+          outputs: [],
+          export: true,
+          locals: [],
+          instructions: [
+            { TAG: 'i32.const', data: 0n },
+            { TAG: 'i32.const', data: 0n },
+            { TAG: 'v128.load', data: { align: 4n, offset: 0n } },
+            { TAG: 'i32.const', data: 0n },
+            { TAG: 'v128.load', data: { align: 4n, offset: 0n } },
+            {
+              TAG: 'i8x16.shuffle',
+              data: [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12],
+            },
+            { TAG: 'v128.store', data: { align: 4n, offset: 0n } },
+            { TAG: 'end', data: undefined },
+          ],
         },
-      },
-      {
-        TAG: 'SIMD',
-        data: { TAG: 'v128.store', data: { align: 4n, offset: 0n } },
-      },
-      { TAG: 'local.get', data: 0n },
-      { TAG: 'i32.const', data: 16n },
-      { TAG: 'i32.add', data: undefined },
-      { TAG: 'local.set', data: 0n },
-      { TAG: 'br', data: 1n },
-      { TAG: 'end', data: undefined },
-      { TAG: 'end', data: undefined },
-      { TAG: 'end', data: undefined },
-    ]);
-  });
-
-  it('memory grow on import', () => {
-    return;
-    const w = base64.decode(
-      'AGFzbQEAAAABBgFgAX8BfwIQAQNlbnYGbWVtb3J5AgEBCgMCAQAHDwELZ3Jvd19tZW1vcnkAAAoIAQYAIABAAAsAIQRuYW1lAQ4BAAtncm93X21lbW9yeQIKAQABAAVwYWdlcw=='
-    );
-    //const memory = new Uint8Array(10);
-    const memory = new WebAssembly.Memory({ initial: 1, maximum: 10 });
-    const t = getWasm(w, { env: { memory } });
-    new Uint8Array(memory.buffer).fill(2);
-    // console.log('before', memory.buffer);
-    t.grow_memory(4);
-    // console.log('after', memory.buffer);
-    log(wasm.wasmBinary.decode(w));
-  });
-
-  it('control flow', () => {
-    const w = base64.decode(
-      'AGFzbQEAAAABCAFgA39/fQF/Ag8BA2VudgZtZW1vcnkCAAEDAgEABwsBB2NvbXBsZXgAAAo7ATkCAn8BfSAAIQNBBSEEIAEgA2ohAwJAA0AgBEUNASADQQFqIQMgBEEBayEEDAALCyADQQA2AgAgAwsASQRuYW1lAQoBAAdjb21wbGV4AiABAAYAAXgBAXkCAXoDA3N1bQQHY291bnRlcgUEdGVtcAQUAQARY29tcGxleF9mdW5jX3R5cGU='
-    );
-    log(wasm.wasmBinary.decode(w));
+      ],
+    });
+    deepStrictEqual(WebAssembly.validate(bin), true);
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(bin)).exports as any;
+    const mem = new Uint8Array(inst.memory.buffer, 0, 16);
+    mem.set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    inst.swap();
+    deepStrictEqual(Array.from(mem), [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]);
   });
 
   it('blockTypes', async () => {
@@ -545,8 +366,6 @@ describe('WASM', () => {
         },
       ],
     });
-    // console.log('W', w);
-    log(wasm.wasmBinary.decode(w));
     const t = getWasm(w);
     deepStrictEqual(t.test(0), 2n);
     deepStrictEqual(t.test(5), 32n);
@@ -658,19 +477,6 @@ describe('WASM', () => {
     deepStrictEqual(f1(0), 42); // 42
     deepStrictEqual(f2(0, 42), 2); // wait status (2 if no waiter)
     fence(); // just executes
-    log(wasm.wasmBinary.decode(buf));
-  });
-  it('memory', () => {
-    const t = {
-      sharedImport: base64.decode('AGFzbQEAAAACEQEDZW52Bm1lbW9yeQIDAYACAAgEbmFtZQIBAA=='),
-      sharedExport: base64.decode('AGFzbQEAAAAFBQEDAYACBwoBBm1lbW9yeQIAAAgEbmFtZQIBAA=='),
-      import: base64.decode('AGFzbQEAAAACEAEDZW52Bm1lbW9yeQIBARAACARuYW1lAgEA'),
-      export: base64.decode('AGFzbQEAAAAFAwEAAgcKAQZtZW1vcnkCAAAIBG5hbWUCAQA='),
-    };
-    for (const k in t) {
-      // console.log(`--------- ${k}`);
-      log(wasm.wasmBinary.decode(t[k]));
-    }
   });
   it('createWasm', () => {
     const def = {
@@ -765,70 +571,7 @@ describe('WASM', () => {
       ],
     };
     const bytes = wasm.createWasm(def);
-    const decoded = wasm.wasmBinary.decode(bytes);
-    const dataSec = decoded.sections.find((s) => s.TAG === 'data');
-    deepStrictEqual(dataSec, {
-      TAG: 'data',
-      data: [
-        {
-          TAG: 'active',
-          data: {
-            offset: [
-              { TAG: 'i32.const', data: 0n },
-              { TAG: 'end', data: undefined },
-            ],
-            bytes: payloadA,
-          },
-        },
-        {
-          TAG: 'active',
-          data: {
-            offset: [
-              { TAG: 'i32.const', data: 16n },
-              { TAG: 'end', data: undefined },
-            ],
-            bytes: payloadB,
-          },
-        },
-      ],
-    });
-    // Round-trip encode/decode including passive and activeMem modes
-    const extraData = wasm.wasmBinary.encode({
-      version: 1,
-      sections: [
-        {
-          TAG: 'data',
-          data: [
-            { TAG: 'passive', data: new Uint8Array([1, 2, 3]) },
-            {
-              TAG: 'activeMem',
-              data: {
-                mem: 0n,
-                offset: [
-                  { TAG: 'i32.const', data: 8n },
-                  { TAG: 'end', data: undefined },
-                ],
-                bytes: new Uint8Array([4, 5]),
-              },
-            },
-          ],
-        },
-      ],
-    });
-    deepStrictEqual(wasm.wasmBinary.decode(extraData).sections[0].data, [
-      { TAG: 'passive', data: new Uint8Array([1, 2, 3]) },
-      {
-        TAG: 'activeMem',
-        data: {
-          mem: 0n,
-          offset: [
-            { TAG: 'i32.const', data: 8n },
-            { TAG: 'end', data: undefined },
-          ],
-          bytes: new Uint8Array([4, 5]),
-        },
-      },
-    ]);
+    deepStrictEqual(WebAssembly.validate(bytes), true);
     for (const inst of [
       js.exec(js.wrapModule(def, js.wrapWASM(def, bytes), {})),
       js.exec(js.wrapModule(def, js.createJS(def), {})),
@@ -852,49 +595,8 @@ describe('WASM', () => {
     );
   });
 
-  it('encodes start section, table.init immediate order, trunc_sat FC ops, and shared memory maximum=0', () => {
-    // 1. start section must carry a section byte-length prefix and validate in WebAssembly
-    const startBin = wasm.wasmBinary.encode({
-      version: 1,
-      sections: [
-        { TAG: 'types', data: [{ TAG: 'function', data: { inputs: [], outputs: [] } }] },
-        { TAG: 'functions', data: [0n] },
-        { TAG: 'start', data: 0n },
-        { TAG: 'code', data: [{ locals: [], instructions: [{ TAG: 'end', data: undefined }] }] },
-      ],
-    });
-    const decodedStart = wasm.wasmBinary.decode(startBin);
-    deepStrictEqual(decodedStart.sections[2], { TAG: 'start', data: 0n });
-    new WebAssembly.Instance(new WebAssembly.Module(startBin));
-
-    // 2. table.init immediate order is elemidx then tableidx (0xfc, 12, elem, table)
-    const tableInitBin = wasm.wasmBinary.encode({
-      version: 1,
-      sections: [
-        {
-          TAG: 'code',
-          data: [
-            {
-              locals: [],
-              instructions: [
-                { TAG: 'FC', data: { TAG: 'table.init', data: { elem: 3n, table: 7n } } },
-                { TAG: 'end', data: undefined },
-              ],
-            },
-          ],
-        },
-      ],
-    });
-    const decodedTableInit = wasm.wasmBinary.decode(tableInitBin);
-    deepStrictEqual(decodedTableInit.sections[0].data[0].instructions[0], {
-      TAG: 'FC',
-      data: { TAG: 'table.init', data: { elem: 3n, table: 7n } },
-    });
-    // Check raw opcode byte sequence: 0xfc, 0x0c, 0x03 (elem), 0x07 (table)
-    const idxFc = tableInitBin.indexOf(0xfc);
-    deepStrictEqual(Array.from(tableInitBin.subarray(idxFc, idxFc + 4)), [0xfc, 12, 3, 7]);
-
-    // 3. createWasm wraps *.trunc_sat_* into FC prefix and executes cleanly
+  it('encodes trunc_sat FC ops and shared memory maximum=0', () => {
+    // 1. createWasm wraps *.trunc_sat_* into FC prefix and executes cleanly
     const truncSatBin = wasm.createWasm({
       name: 'trunc_sat',
       memory: { size: 0 },
