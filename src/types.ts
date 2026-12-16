@@ -820,6 +820,16 @@ final = op(t2, t3)               // (a⊕b) ⊕ (c⊕d)
   return res as GetOpsFnOp<T>;
 }
 
+const TYPE_MASKS: Partial<Record<TypeName, number | bigint>> = {
+  i64: I64_MASK_N,
+  u64: U64_MASK_N,
+  i32: I_MASK,
+  u32: U32_MASK,
+  i16: I_MASK,
+  u16: U16_MASK,
+  i8: I_MASK,
+  u8: U8_MASK,
+};
 /**
  * Returns an all-ones scalar mask for integer scalar types.
  *
@@ -840,16 +850,34 @@ export function getMask(
   | typeof U32_MASK
   | typeof U16_MASK
   | typeof U8_MASK {
-  if (type === 'i64') return I64_MASK_N;
-  else if (type === 'u64') return U64_MASK_N;
-  else if (type === 'i32') return I_MASK;
-  else if (type === 'u32') return U32_MASK;
-  else if (type === 'i16') return I_MASK;
-  else if (type === 'u16') return U16_MASK;
-  else if (type === 'i8') return I_MASK;
-  else if (type === 'u8') return U8_MASK;
-  else throw new Error('not implemented');
+  const mask = TYPE_MASKS[type];
+  if (mask === undefined) throw new Error('not implemented');
+  return mask as any;
 }
+
+const EXTEND_SIMD_PAIRS: Record<string, string> = {
+  i8x16: 'i16x8',
+  i16x8: 'i32x4',
+  i32x4: 'i64x2',
+};
+
+const canCastScalar = (fromType: TypeName, toType: TypeName): boolean => {
+  if (fromType === toType) return true;
+  const isSmall = (t: TypeName) => SmallIntType.has(t) && ScalarType.has(t);
+  if (FloatType.has(fromType) || FloatType.has(toType)) {
+    return (
+      (fromType === 'f32' && (toType === 'i32' || toType === 'u32')) ||
+      ((fromType === 'i32' || fromType === 'u32') && toType === 'f32') ||
+      (fromType === 'f64' && (toType === 'i64' || toType === 'u64')) ||
+      ((fromType === 'i64' || fromType === 'u64') && toType === 'f64')
+    );
+  }
+  if (sizeof(fromType) === sizeof(toType)) return true;
+  return (
+    (isSmall(fromType) && (toType === 'i32' || toType === 'u32')) ||
+    (isSmall(toType) && (fromType === 'i32' || fromType === 'u32'))
+  );
+};
 
 function convert(
   f: ModuleGraph,
@@ -865,42 +893,42 @@ function convert(
   const bigScalar = (t: TypeName) => BigIntScalarType.has(t);
   const bigParts = (t: TypeName) => sizeof(t) / 8;
   const bigPartType = (t: TypeName) => (t.startsWith('i') ? 'i64' : 'u64') as TypeName;
-  const sameSignedness = (a: TypeName, b: TypeName) => a.startsWith('i') === b.startsWith('i');
+  const packLanes = (toOps: GetOpsFnOp<any>, vals: FnOp[]) => {
+    let acc = toOps.const(0);
+    for (let i = 0; i < vals.length; i++) acc = toOps.replaceLane(acc, i, vals[i]);
+    return acc;
+  };
   if (bigScalar(fromType) || bigScalar(toType)) {
     if (SIMDType.has(fromType) || SIMDType.has(toType))
       throw new Error('big-int SIMD not supported');
-    if (!sameSignedness(fromType, toType))
+    if (fromType.startsWith('i') !== toType.startsWith('i'))
       throw new Error(`convert(${fromType} -> ${toType}): signedness mismatch`);
     if (bigScalar(toType)) {
       const partType = bigPartType(toType);
       const parts = bigParts(toType);
       const partOps = f.types[partType] as GetOpsFnOp<any>;
-      const zero = partOps.const(0);
-      const shift63 = partOps.const(63);
-      const fill = (v: FnOp) =>
-        partType.startsWith('i') ? f.op(partType, 'shr', [v, shift63]) : zero;
       const makeVirtual = (vals: FnOp[]) => [f.op(toType, 'virtual', vals)];
       if (Array.isArray(value)) {
         if (fromType === partType && value.length === parts) return makeVirtual(value);
         if ((fromType === 'u32' || fromType === 'i32') && value.length === parts * 2) {
-          const out = [];
-          for (let i = 0; i < parts; i++) {
-            const lo = value[i * 2];
-            const hi = value[i * 2 + 1];
-            out.push(convert(f, fromType, partType, [lo, hi])[0]);
-          }
-          return makeVirtual(out);
+          return makeVirtual(
+            Array.from(
+              { length: parts },
+              (_, i) => convert(f, fromType, partType, [value[i * 2], value[i * 2 + 1]])[0]
+            )
+          );
         }
         throw new Error(`convert(${fromType} -> ${toType}): wrong length`);
       }
       if (fromType === 'u32' || fromType === 'i32' || fromType === 'u64' || fromType === 'i64') {
         const lo = convert(f, fromType, partType, value)[0];
-        const hi = fill(lo);
+        const hi = partType.startsWith('i')
+          ? f.op(partType, 'shr', [lo, partOps.const(63)])
+          : partOps.const(0);
         return makeVirtual([lo, ...new Array(parts - 1).fill(hi)]);
       }
       throw new Error(`convert(${fromType} -> ${toType}): not implemented`);
     }
-    if (!bigScalar(fromType)) throw new Error(`convert(${fromType} -> ${toType}): not implemented`);
     const partType = bigPartType(fromType);
     const parts = bigParts(fromType);
     let vals = Array.isArray(value) ? value : undefined;
@@ -911,182 +939,107 @@ function convert(
     if (!vals || vals.length !== parts)
       throw new Error(`convert(${fromType} -> ${toType}): wrong length`);
     if (toType === partType) return vals;
-    if (toType === 'u32' || toType === 'i32') {
-      const out = [];
-      for (const part of vals) out.push(...convert(f, partType, toType, part));
-      return out;
-    }
+    if (toType === 'u32' || toType === 'i32')
+      return vals.flatMap((part) => convert(f, partType, toType, part));
     throw new Error(`convert(${fromType} -> ${toType}): not implemented`);
   }
-  if (
-    IntType.has(fromType) &&
-    IntType.has(toType) &&
-    !SIMDType.has(fromType) &&
-    !SIMDType.has(toType)
-  ) {
-    const sizeFrom = sizeof(fromType);
-    const sizeTo = sizeof(toType);
-    if (sizeFrom > sizeTo && sizeFrom % sizeTo === 0) {
-      if (Array.isArray(value)) throw new Error('not implemented');
-      const count = sizeFrom / sizeTo;
-      const parts = [];
-      for (let i = 0; i < count; i++) {
-        const shift = i * sizeTo * 8;
-        const part = shift === 0 ? value : F.shr(value, shift);
-        parts.push(f.op(toType, 'smallCast', [part], { from: fromType }));
+  const fromSimd = SIMDType.has(fromType);
+  const toSimd = SIMDType.has(toType);
+  if (!fromSimd && !toSimd) {
+    if (IntType.has(fromType) && IntType.has(toType)) {
+      const sizeFrom = sizeof(fromType);
+      const sizeTo = sizeof(toType);
+      if (sizeFrom > sizeTo && sizeFrom % sizeTo === 0) {
+        if (Array.isArray(value)) throw new Error('not implemented');
+        return Array.from({ length: sizeFrom / sizeTo }, (_, i) => {
+          const shift = i * sizeTo * 8;
+          return f.op(toType, 'smallCast', [shift === 0 ? value : F.shr(value, shift)], {
+            from: fromType,
+          });
+        });
       }
-      return parts;
+    }
+    if (smallScalar(fromType) || smallScalar(toType)) {
+      if (Array.isArray(value)) throw new Error('not implemented');
+      return [f.op(toType, 'smallCast', [value], { from: fromType })];
     }
   }
-  if (
-    !SIMDType.has(fromType) &&
-    !SIMDType.has(toType) &&
-    (smallScalar(fromType) || smallScalar(toType))
-  ) {
-    if (Array.isArray(value)) throw new Error('not implemented');
-    return [f.op(toType, 'smallCast', [value], { from: fromType })];
-  }
-  if (SIMDType.has(toType) && BigIntType.has(ScalarOf(toType)) && !SIMDType.has(fromType)) {
+  if (toSimd && BigIntType.has(ScalarOf(toType)) && !fromSimd) {
     if (Array.isArray(value)) {
       if (value.length !== lanesOf(toType)) throw new Error('lanes!==value.length');
-      let acc = T.const(0);
-      for (let i = 0; i < value.length; i++) acc = T.replaceLane(acc, i, value[i]);
-      return [acc];
+      return [packLanes(T, value)];
     }
     const laneType = ScalarOf(toType) as TypeName;
-    const laneVal = convert(f, fromType, laneType, value)[0];
-    return convert(f, laneType, toType, laneVal);
+    return convert(f, laneType, toType, convert(f, fromType, laneType, value)[0]);
   }
-  // Basic
+  const normFrom = normSignedness(fromType);
+  const normTo = normSignedness(toType);
+  // Basic scalar float/int conversions
   if (fromType === 'f32' && toType === 'f64') {
     if (Array.isArray(value)) throw new Error('not implemented');
     return [f.op(toType, 'promote_f32', [value])];
   } else if (fromType === 'f64' && toType === 'f32') {
     if (Array.isArray(value)) throw new Error('not implemented');
     return [f.op(toType, 'demote_f64', [value])];
-  } else if (
-    (fromType === 'f32' || fromType === 'f64') &&
-    (toType === 'i32' || toType === 'u32' || toType === 'i64' || toType === 'u64')
-  ) {
+  } else if ((fromType === 'f32' || fromType === 'f64') && !toSimd && IntType.has(toType)) {
     if (Array.isArray(value)) throw new Error('not implemented');
-    const sign = toType.startsWith('i') ? '_s' : '_u';
-    return [f.op(toType, `trunc_${fromType}${sign}`, [value])];
-  } else if (
-    (fromType === 'i32' || fromType === 'u32' || fromType === 'i64' || fromType === 'u64') &&
-    (toType === 'f32' || toType === 'f64')
-  ) {
+    return [f.op(toType, `trunc_${fromType}_${toType[0] === 'i' ? 's' : 'u'}`, [value])];
+  } else if (!fromSimd && IntType.has(fromType) && (toType === 'f32' || toType === 'f64')) {
     if (Array.isArray(value)) throw new Error('not implemented');
-    const sign = fromType.startsWith('i') ? '_s' : '_u';
     const srcType = fromType.includes('64') ? 'i64' : 'i32';
-    return [f.op(toType, `convert_${srcType}${sign}`, [value])];
-  } else if (
-    (fromType === 'i8x16' || fromType === 'u8x16') &&
-    (toType === 'i16x8' || toType === 'u16x8')
-  ) {
+    return [f.op(toType, `convert_${srcType}_${fromType[0] === 'i' ? 's' : 'u'}`, [value])];
+  } else if (EXTEND_SIMD_PAIRS[normFrom] === normTo) {
     if (Array.isArray(value)) throw new Error('non implemented');
-    const sign = fromType.startsWith('i') ? '_s' : '_u';
+    const sign = fromType[0] === 'i' ? '_s' : '_u';
     return [
-      f.op(toType, `extend_low_i8x16${sign}`, [value]),
-      f.op(toType, `extend_high_i8x16${sign}`, [value]),
+      f.op(toType, `extend_low_${normFrom}${sign}`, [value]),
+      f.op(toType, `extend_high_${normFrom}${sign}`, [value]),
     ];
-  } else if (
-    (fromType === 'i16x8' || fromType === 'u16x8') &&
-    (toType === 'i32x4' || toType === 'u32x4')
-  ) {
-    if (Array.isArray(value)) throw new Error('non implemented');
-    const sign = fromType.startsWith('i') ? '_s' : '_u';
-    return [
-      f.op(toType, `extend_low_i16x8${sign}`, [value]),
-      f.op(toType, `extend_high_i16x8${sign}`, [value]),
-    ];
-  } else if (
-    (fromType === 'i32x4' || fromType === 'u32x4') &&
-    (toType === 'i64x2' || toType === 'u64x2')
-  ) {
-    if (Array.isArray(value)) throw new Error('non implemented');
-    const sign = fromType.startsWith('i') ? '_s' : '_u';
-    return [
-      f.op(toType, `extend_low_i32x4${sign}`, [value]),
-      f.op(toType, `extend_high_i32x4${sign}`, [value]),
-    ];
-  } else if (
-    (fromType === 'u64x4' || fromType === 'i64x4') &&
-    (toType === 'u32x4' || toType === 'i32x4')
-  ) {
+  } else if (normFrom === 'i64x4' && normTo === 'i32x4') {
     if (Array.isArray(value)) throw new Error('not supported');
     return [
       f.op(fromType, 'to_i32_low', [value], { type: toType }),
       f.op(fromType, 'to_i32_high', [value], { type: toType }),
     ];
-  } else if ((fromType === 'u32' || fromType === 'i32') && (toType === 'u64' || toType === 'i64')) {
-    // depends on source only
-    // i64.from(i32) -> i64.extend_i32_s
-    // i64.from(u32) -> i64.extend_i32_u
-    // u64.from(i32) -> i64.extend_i32_s
-    // u64.from(u32) -> i64.extend_i32_u
-    // 1-arg: true extension (depends on source signedness)
-    const sign = fromType.startsWith('i') ? '_s' : '_u';
-    const op = `extend_i32${sign}`;
-    // 2-arg: value is already split [lo, hi] => PACK BITS, do NOT sign-extend lo
+  } else if (normFrom === 'i32' && normTo === 'i64') {
+    // 2-arg [lo, hi] packs raw bits without sign-extending lo; 1-arg extends by source signedness.
     if (Array.isArray(value)) {
       if (value.length !== 2) throw new Error('wrong length');
-      const lo32 = value[0];
-      const hi32 = value[1];
-      const lo = f.op(toType, 'extend_i32_u', [lo32]);
-      const hi = f.op(toType, 'extend_i32_u', [hi32]);
+      const lo = f.op(toType, 'extend_i32_u', [value[0]]);
+      const hi = f.op(toType, 'extend_i32_u', [value[1]]);
       return [T.or(T.shl(hi, 32), lo)];
     }
-    const val = value;
-    return [f.op(toType, op, [val])];
-  } else if (
-    (fromType === 'u64' && toType === 'u32') ||
-    (fromType === 'i64' && toType === 'i32') ||
-    (fromType === 'u64' && toType === 'i32') ||
-    (fromType === 'i64' && toType === 'u32')
-  ) {
+    return [f.op(toType, `extend_i32_${fromType[0] === 'i' ? 's' : 'u'}`, [value])];
+  } else if (normFrom === 'i64' && normTo === 'i32') {
     if (Array.isArray(value) && value.length !== 1) throw new Error('wrong length');
     const val = Array.isArray(value) ? value[0] : value;
-    //console.log('to i64', this.ops.get(val.idx), new Error().stack);
-    // lo, hi
     return [f.op(toType, 'wrap_i64', [val]), f.op(toType, 'wrap_i64', [F.shr(val, 32)])];
-  } else if (
-    fromType === toType ||
-    (fromType === 'i32' && toType === 'u32') ||
-    (fromType === 'u32' && toType === 'i32') ||
-    (fromType === 'i64' && toType === 'u64') ||
-    (fromType === 'u64' && toType === 'i64')
-  ) {
+  } else if (fromType === toType || (!fromSimd && !toSimd && normFrom === normTo)) {
     return Array.isArray(value) ? value : [value];
+  } else if (normFrom === 'i32' && (normTo === 'i64x2' || normTo === 'i64x4')) {
+    return convert(f, 'u64', toType, convert(f, fromType, 'u64', value)[0]);
+  } else if (normFrom === 'i64' && normTo === 'i32x4') {
+    const sType = ScalarOf(toType);
+    return convert(f, fromType, sType, value).map((i) => convert(f, sType, toType, i)[0]);
   } else if (
-    ['i32', 'u32'].includes(fromType) &&
-    ['u64x2', 'i64x2', 'i64x4', 'u64x4'].includes(toType)
+    (normFrom === 'i32' && normTo === 'i32x4') ||
+    (normFrom === 'i64' && normTo === 'i64x2')
   ) {
-    // TODO: simplify this?
-    const t = convert(f, fromType, 'u64', value)[0];
-    return convert(f, 'u64', toType, t);
-  } else if (['i64', 'u64'].includes(fromType) && ['u32x4', 'i32x4'].includes(toType)) {
-    const sType = toType.split('x')[0] as TypeName;
-    const chunks = convert(f, fromType, sType, value);
-    return chunks.map((i) => convert(f, sType, toType, i)[0]);
-  } else if (
-    (fromType === 'i32' && toType === 'u32x4') ||
-    (fromType === 'u32' && toType === 'i32x4') ||
-    (fromType === 'i64' && toType === 'u64x2') ||
-    (fromType === 'u64' && toType === 'i64x2')
-  ) {
-    const sType = toType.split('x')[0] as TypeName;
-    const x = convert(f, fromType, sType, value);
-    return convert(f, sType, toType, Array.isArray(value) ? x : x[0]);
-  } else if (
-    SIMDType.has(fromType) &&
-    SIMDType.has(toType) &&
+    const sType = ScalarOf(toType);
+    if (fromType !== sType) {
+      const x = convert(f, fromType, sType, value);
+      return convert(f, sType, toType, Array.isArray(value) ? x : x[0]);
+    }
+  }
+  if (
+    fromSimd &&
+    toSimd &&
     lanesOf(fromType) === lanesOf(toType) &&
     sizeof(fromType) !== sizeof(toType)
   ) {
     const lanes = lanesOf(fromType);
     const fromLane = ScalarOf(fromType) as TypeName;
     const toLane = ScalarOf(toType) as TypeName;
-    const toOps = T as GetOpsFnOp<any>;
     const srcLanes = Array.isArray(value)
       ? value
       : utils.seq(lanes).map((i) => (F as any).extractLane(value, i));
@@ -1095,85 +1048,55 @@ function convert(
     const parts = convs[0]?.length || 0;
     if (!parts) throw new Error('empty conversion');
     for (const c of convs) if (c.length !== parts) throw new Error('conversion arity mismatch');
-    const outs = [];
-    for (let p = 0; p < parts; p++) {
-      let acc = toOps.const(0);
-      for (let i = 0; i < lanes; i++) acc = toOps.replaceLane(acc, i, convs[i][p]);
-      outs.push(acc);
-    }
-    return outs;
-  } else if (
-    SIMDType.has(fromType) &&
-    SIMDType.has(toType) &&
-    sizeof(fromType) === sizeof(toType)
-  ) {
+    return Array.from({ length: parts }, (_, p) =>
+      packLanes(
+        T,
+        Array.from({ length: lanes }, (_, i) => convs[i][p])
+      )
+    );
+  } else if (fromSimd && toSimd && sizeof(fromType) === sizeof(toType)) {
     if (Array.isArray(value)) throw new Error('not supported');
     return [f.op(toType, 'cast', [value], { from: fromType })];
-  } else if (normSignedness(toType).startsWith(`${normSignedness(fromType)}x`)) {
+  } else if (normTo.startsWith(`${normFrom}x`)) {
     if (Array.isArray(value)) {
       if (value.length !== lanesOf(toType)) throw new Error('lanes!==value.length');
-      let acc = T.const(0);
-      for (let i = 0; i < value.length; i++) acc = T.replaceLane(acc, i, value[i]);
-      return [acc];
+      return [packLanes(T, value)];
     }
-    // chunk -> vector: splat
     return [(T as any).splat(value)];
-  } else if (normSignedness(fromType).startsWith(`${normSignedness(toType)}x`)) {
-    if (Array.isArray(value)) return value.map((i) => convert(f, fromType, toType, i)).flat(1);
-    // vector -> chunk: extractLanes
-    return utils.seq(lanesOf(fromType)).map((i) => F.extractLane(value, i)); // vector -> scalar
+  } else if (normFrom.startsWith(`${normTo}x`)) {
+    if (Array.isArray(value)) return value.flatMap((i) => convert(f, fromType, toType, i));
+    return utils.seq(lanesOf(fromType)).map((i) => F.extractLane(value, i));
   }
   throw new Error(`convert(${fromType} -> ${toType}): not implemented`);
 }
 
 function cast(f: ModuleGraph, fromType: TypeName, toType: TypeName, value: FnOp): FnOp[] {
   if (fromType === toType) return [value];
-  const isScalar = (t: TypeName) => !SIMDType.has(t);
-  const isSmall = (t: TypeName) => SmallIntType.has(t) && ScalarType.has(t);
   if (Array.isArray(value)) throw new Error('cast: arrays not supported');
-  let ok = false;
-
-  if (isScalar(fromType) && isScalar(toType)) {
-    if (FloatType.has(fromType) || FloatType.has(toType)) {
-      if (fromType === 'f32' && (toType === 'i32' || toType === 'u32')) {
-        const bits = f.op('i32', 'reinterpret_f32', [value]);
-        return [f.op(toType, 'cast', [bits], { from: 'i32' })];
-      }
-      if ((fromType === 'i32' || fromType === 'u32') && toType === 'f32')
-        return [f.op('f32', 'reinterpret_i32', [value])];
-      if (fromType === 'f64' && (toType === 'i64' || toType === 'u64')) {
-        const bits = f.op('i64', 'reinterpret_f64', [value]);
-        return [f.op(toType, 'cast', [bits], { from: 'i64' })];
-      }
-      if ((fromType === 'i64' || fromType === 'u64') && toType === 'f64')
-        return [f.op('f64', 'reinterpret_i64', [value])];
+  const fromSimd = SIMDType.has(fromType);
+  const toSimd = SIMDType.has(toType);
+  if (!fromSimd && !toSimd) {
+    if (!canCastScalar(fromType, toType))
       throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
+    if (FloatType.has(fromType)) {
+      const intT = fromType === 'f32' ? 'i32' : 'i64';
+      const bits = f.op(intT, `reinterpret_${fromType}`, [value]);
+      return [f.op(toType, 'cast', [bits], { from: intT })];
     }
-    const sizeMismatch = sizeof(fromType) !== sizeof(toType);
-    if (sizeMismatch) {
-      if (isSmall(fromType) || isSmall(toType)) {
-        if (!(
-          (isSmall(fromType) && (toType === 'i32' || toType === 'u32')) ||
-          (isSmall(toType) && (fromType === 'i32' || fromType === 'u32'))
-        ))
-          throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
-      } else throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
-    }
-    ok = true;
+    if (FloatType.has(toType))
+      return [f.op(toType, `reinterpret_${toType === 'f32' ? 'i32' : 'i64'}`, [value])];
+    return [f.op(toType, 'cast', [value], { from: fromType })];
   }
-  if (SIMDType.has(fromType) && SIMDType.has(toType)) {
-    const fromLane = ScalarOf(fromType);
-    const toLane = ScalarOf(toType);
-    if (sizeof(fromLane) !== sizeof(toLane))
+  if (fromSimd && toSimd) {
+    if (
+      sizeof(ScalarOf(fromType)) !== sizeof(ScalarOf(toType)) ||
+      lanesOf(fromType) !== lanesOf(toType) ||
+      sizeof(fromType) !== sizeof(toType)
+    )
       throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
-    if (lanesOf(fromType) !== lanesOf(toType))
-      throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
-    if (sizeof(fromType) !== sizeof(toType))
-      throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
-    ok = true;
+    return [f.op(toType, 'cast', [value], { from: fromType })];
   }
-  if (!ok) throw new Error(`cast(${fromType} -> ${toType}): not implemented`);
-  return [f.op(toType, 'cast', [value], { from: fromType })];
+  throw new Error(`cast(${fromType} -> ${toType}): not implemented`);
 }
 
 function genSIMDPairs<T extends TypeName>(f: ModuleGraph, typeName: T): GetOpsFnOp<T> {
@@ -1337,59 +1260,29 @@ export function genRuntimeTypeMod(opts: { conversions?: boolean; casts?: boolean
   const conversions = opts.conversions !== false;
   const casts = opts.casts !== false;
   const mod = new Module('runtimeTypes');
-  const isSmall = (t: TypeName) => SmallIntType.has(t) && ScalarType.has(t);
-  const canCastScalar = (fromType: TypeName, toType: TypeName) => {
-    if (fromType === toType) return true;
-    if (FloatType.has(fromType) || FloatType.has(toType)) {
-      return (
-        (fromType === 'f32' && (toType === 'i32' || toType === 'u32')) ||
-        ((fromType === 'i32' || fromType === 'u32') && toType === 'f32') ||
-        (fromType === 'f64' && (toType === 'i64' || toType === 'u64')) ||
-        ((fromType === 'i64' || fromType === 'u64') && toType === 'f64')
-      );
-    }
-    if (sizeof(fromType) === sizeof(toType)) return true;
-    return (
-      (isSmall(fromType) && (toType === 'i32' || toType === 'u32')) ||
-      (isSmall(toType) && (fromType === 'i32' || fromType === 'u32'))
-    );
-  };
   for (const typeName of ScalarType) {
     if (BigIntType.has(typeName)) continue;
     for (const op of opsForType(typeName)) {
       const outType = opsCompare.has(op) ? 'u32' : typeName;
-      if (opsShifts.has(op)) {
-        mod.fn(`${typeName}_${op}`, [typeName, 'i32'], typeName, (f, A, shift) => {
-          return [(f.types[typeName] as any)[op](A, shift)];
-        });
-      } else if (ops1Arg.has(op)) {
-        mod.fn(`${typeName}_${op}`, [typeName], outType, (f, A) => {
-          return [(f.types[typeName] as any)[op](A)];
-        });
-      } else {
-        mod.fn(`${typeName}_${op}`, [typeName, typeName], outType, (f, A, B) => {
-          return [(f.types[typeName] as any)[op](A, B)];
-        });
-      }
+      const inTypes: TypeName[] = opsShifts.has(op)
+        ? [typeName, 'i32']
+        : ops1Arg.has(op)
+          ? [typeName]
+          : [typeName, typeName];
+      mod.fn(`${typeName}_${op}`, inTypes, outType, (f, ...args) => [
+        (f.types[typeName] as any)[op](...args),
+      ]);
     }
-    if (conversions) {
-      for (const oType of ScalarType) {
-        if (oType === typeName) continue;
-        if (BigIntType.has(oType)) continue;
-        mod.fn(`${typeName}_from_${oType}`, [oType], typeName, (f, A) => {
-          return f.types[typeName].from(oType, A);
-        });
-      }
-    }
-    if (casts) {
-      for (const oType of ScalarType) {
-        if (oType === typeName) continue;
-        if (BigIntType.has(oType)) continue;
-        if (!canCastScalar(oType, typeName)) continue;
-        mod.fn(`${typeName}_cast_${oType}`, [oType], typeName, (f, A) => {
-          return [f.types[typeName].castFrom(oType, A)];
-        });
-      }
+    for (const oType of ScalarType) {
+      if (oType === typeName || BigIntType.has(oType)) continue;
+      if (conversions)
+        mod.fn(`${typeName}_from_${oType}`, [oType], typeName, (f, A) =>
+          f.types[typeName].from(oType, A)
+        );
+      if (casts && canCastScalar(oType, typeName))
+        mod.fn(`${typeName}_cast_${oType}`, [oType], typeName, (f, A) => [
+          f.types[typeName].castFrom(oType, A),
+        ]);
     }
   }
   return mod;
@@ -1417,23 +1310,30 @@ export function genRuntimeTypes(): any {
   if (runtimeTypesCache) return runtimeTypesCache;
   const f64Buf = new Float64Array(1);
   const u32Buf = new Uint32Array(f64Buf.buffer);
+  const CMP_OPS: Record<string, (a: any, b: any) => boolean> = {
+    eq: (a, b) => a === b,
+    ne: (a, b) => a !== b,
+    lt: (a, b) => a < b,
+    gt: (a, b) => a > b,
+    le: (a, b) => a <= b,
+    ge: (a, b) => a >= b,
+  };
   const evalInt = (bits: number, signed: boolean, op: string, a: bigint, b: bigint = _0n): any => {
     const bitsN = BigInt(bits);
     const mask = (_1n << bitsN) - _1n;
-    const shiftMask = bitsN - _1n;
     const uA = BigInt.asUintN(bits, a);
     const uB = BigInt.asUintN(bits, b);
     const sA = BigInt.asIntN(bits, a);
-    const sB = BigInt.asIntN(bits, b);
     const A = signed ? sA : uA;
-    const B = signed ? sB : uB;
-    const sh = uB & shiftMask;
+    const B = signed ? BigInt.asIntN(bits, b) : uB;
+    if (CMP_OPS[op]) return CMP_OPS[op](A, B);
+    const sh = uB & (bitsN - _1n);
     if (op === 'add') return A + B;
     if (op === 'sub') return A - B;
     if (op === 'mul') return A * B;
     if (op === 'div' || op === 'rem') {
       if (B === _0n) throw new Error('integer divide by zero');
-      if (signed && op === 'div' && sA === -(_1n << (bitsN - _1n)) && sB === -_1n)
+      if (signed && op === 'div' && sA === -(_1n << (bitsN - _1n)) && B === -_1n)
         throw new Error('integer overflow');
       return op === 'div' ? A / B : A % B;
     }
@@ -1450,32 +1350,31 @@ export function genRuntimeTypes(): any {
     if (op === 'shr') return signed ? sA >> sh : uA >> sh;
     if (op === 'rotl') return sh === _0n ? uA : ((uA << sh) | (uA >> (bitsN - sh))) & mask;
     if (op === 'rotr') return sh === _0n ? uA : ((uA >> sh) | (uA << (bitsN - sh))) & mask;
-    if (op === 'eq') return A === B;
-    if (op === 'ne') return A !== B;
-    if (op === 'lt') return A < B;
-    if (op === 'gt') return A > B;
-    if (op === 'le') return A <= B;
-    if (op === 'ge') return A >= B;
     if (op === 'eqz') return uA === _0n;
-    if (op === 'clz') {
+    if (op === 'clz' || op === 'ctz' || op === 'popcnt') {
       let n = 0;
-      for (let i = bitsN - _1n; i >= _0n; i -= _1n, n++) if ((uA >> i) & _1n) break;
-      return BigInt(n);
-    }
-    if (op === 'ctz') {
-      let n = 0;
-      for (let i = _0n; i < bitsN; i += _1n, n++) if ((uA >> i) & _1n) break;
-      return BigInt(n);
-    }
-    if (op === 'popcnt') {
-      let n = 0;
-      for (let x = uA; x > _0n; x &= x - _1n) n++;
+      if (op === 'clz') for (let i = bitsN - _1n; i >= _0n && !((uA >> i) & _1n); i -= _1n) n++;
+      else if (op === 'ctz') for (let i = _0n; i < bitsN && !((uA >> i) & _1n); i += _1n) n++;
+      else for (let x = uA; x > _0n; x &= x - _1n) n++;
       return BigInt(n);
     }
     throw new Error(`runtimeTypes: unknown int op ${op}`);
   };
+  const FLOAT_UNARY: Record<string, (a: number) => number> = {
+    neg: (a) => -a,
+    abs: Math.abs,
+    ceil: Math.ceil,
+    floor: Math.floor,
+    trunc: Math.trunc,
+    sqrt: Math.sqrt,
+  };
   const evalFloat = (is32: boolean, op: string, a: number, b = 0): any => {
+    if (CMP_OPS[op]) return CMP_OPS[op](a, b);
+    if (op === 'eqz') return a === 0;
+    if (op === 'isNaN') return Number.isNaN(a);
     const f = is32 ? Math.fround : (x: number) => x;
+    if (op === 'abs') return Math.abs(a);
+    if (FLOAT_UNARY[op]) return f(FLOAT_UNARY[op](a));
     if (op === 'add') return f(a + b);
     if (op === 'sub') return f(a - b);
     if (op === 'mul') return f(a * b);
@@ -1486,12 +1385,6 @@ export function genRuntimeTypes(): any {
           ? Number.NaN
           : a
         : f(a - Math.trunc(a / b) * b);
-    if (op === 'neg') return f(-a);
-    if (op === 'abs') return Math.abs(a);
-    if (op === 'ceil') return f(Math.ceil(a));
-    if (op === 'floor') return f(Math.floor(a));
-    if (op === 'trunc') return f(Math.trunc(a));
-    if (op === 'sqrt') return f(Math.sqrt(a));
     if (op === 'nearest') {
       if (!Number.isFinite(a) || a === 0) return a;
       const r = Math.round(a);
@@ -1500,64 +1393,31 @@ export function genRuntimeTypes(): any {
     }
     if (op === 'copysign') {
       f64Buf[0] = b;
-      const neg = u32Buf[1] >>> 31 !== 0;
-      return f(neg ? -Math.abs(a) : Math.abs(a));
+      return f(u32Buf[1] >>> 31 !== 0 ? -Math.abs(a) : Math.abs(a));
     }
-    if (op === 'min')
-      return Number.isNaN(a) || Number.isNaN(b)
-        ? Number.NaN
-        : a === 0 && b === 0
+    if (op === 'min' || op === 'max') {
+      if (Number.isNaN(a) || Number.isNaN(b)) return Number.NaN;
+      if (a === 0 && b === 0)
+        return op === 'min'
           ? Object.is(a, -0) || Object.is(b, -0)
             ? -0
             : 0
-          : f(Math.min(a, b));
-    if (op === 'max')
-      return Number.isNaN(a) || Number.isNaN(b)
-        ? Number.NaN
-        : a === 0 && b === 0
-          ? Object.is(a, 0) || Object.is(b, 0)
+          : Object.is(a, 0) || Object.is(b, 0)
             ? 0
-            : -0
-          : f(Math.max(a, b));
-    if (op === 'eq') return a === b;
-    if (op === 'ne') return a !== b;
-    if (op === 'lt') return a < b;
-    if (op === 'gt') return a > b;
-    if (op === 'le') return a <= b;
-    if (op === 'ge') return a >= b;
-    if (op === 'eqz') return a === 0;
-    if (op === 'isNaN') return Number.isNaN(a);
+            : -0;
+      return f(op === 'min' ? Math.min(a, b) : Math.max(a, b));
+    }
     throw new Error(`runtimeTypes: unknown float op ${op}`);
   };
   const res: any = {};
-  const scalarBinOps = [
-    'add',
-    'mul',
-    'and',
-    'xor',
-    'or',
-    'div',
-    'sub',
-    'rotl',
-    'rotr',
-    'shl',
-    'shr',
-    'eq',
-    'ne',
-    'lt',
-    'gt',
-    'le',
-    'ge',
-  ] as const;
+  const scalarBinOps = 'add mul and xor or div sub rotl rotr shl shr eq ne lt gt le ge'.split(' ');
   const scalarUnOps = ['not', 'eqz', 'ctz', 'clz', 'popcnt'] as const;
   for (const typeName of ['i32', 'u32', 'i64', 'u64'] as const) {
     const bits = typeName.endsWith('64') ? 64 : 32;
     const signed = typeName.startsWith('i');
     const wrap = (v: any) =>
       typeof v === 'boolean'
-        ? v
-          ? 1
-          : 0
+        ? Number(v)
         : bits === 64
           ? BigInt.asIntN(64, v)
           : Number(BigInt.asIntN(32, v));

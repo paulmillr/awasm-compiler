@@ -917,6 +917,66 @@ export class ModuleGraph {
 /**
  * Converts TreeDAG function into stack based list of instructions
  */
+const WASM_U2I: Record<string, types.WasmType> = {
+  u32: 'i32',
+  u64: 'i64',
+  u8x16: 'i8x16',
+  u16x8: 'i16x8',
+  u32x4: 'i32x4',
+  u64x2: 'i64x2',
+};
+const V128_TAG_OPS = /* @__PURE__ */ new Set([
+  'store',
+  'load',
+  'and',
+  'xor',
+  'or',
+  'andnot',
+  'const',
+  'not',
+  'bitselect',
+]);
+const SIGNED_TAG_OPS = /* @__PURE__ */ new Set([
+  'shr',
+  'div',
+  'rem',
+  'lt',
+  'gt',
+  'le',
+  'ge',
+  'min',
+  'max',
+]);
+const SIMPLE_INSTR_OPS = /* @__PURE__ */ new Set(
+  /* @__PURE__ */ (
+    'abs sqrt ceil floor trunc nearest isNaN rotr rotl shr shl sub not div rem ' +
+    'eqz eq ne lt gt le ge neg andnot ctz clz popcnt bitselect ' +
+    'extend_i32_u extend_i32_s ' +
+    'extend_low_i32x4_s extend_low_i32x4_u extend_high_i32x4_s extend_high_i32x4_u ' +
+    'extend_low_i8x16_s extend_low_i8x16_u extend_high_i8x16_s extend_high_i8x16_u ' +
+    'extend_low_i16x8_s extend_low_i16x8_u extend_high_i16x8_s extend_high_i16x8_u ' +
+    'extmul_low_i8x16_s extmul_low_i8x16_u extmul_high_i8x16_s extmul_high_i8x16_u ' +
+    'extmul_low_i16x8_s extmul_low_i16x8_u extmul_high_i16x8_s extmul_high_i16x8_u ' +
+    'trunc_f32_s trunc_f32_u trunc_f64_s trunc_f64_u ' +
+    'convert_i32_s convert_i32_u convert_i64_s convert_i64_u ' +
+    'demote_f64 promote_f32 copysign low_big high_big join_big splat ' +
+    'reinterpret_f32 reinterpret_i32 reinterpret_f64 reinterpret_f64_low reinterpret_f64_high reinterpret_i64'
+  ).split(' ')
+);
+const VARIADIC_INSTR_OPS = /* @__PURE__ */ new Set([
+  'xor',
+  'or',
+  'and',
+  'add',
+  'mul',
+  'min',
+  'max',
+  'extmul_low_i32x4_u',
+  'extmul_low_i32x4_s',
+  'extmul_high_i32x4_u',
+  'extmul_high_i32x4_s',
+]);
+
 function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   const { node: fnNode, idx: fnNodeIdx } = fn.getCurFn();
   let lastIdx = 0;
@@ -925,45 +985,33 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     type = types.normType(type) as TypeName;
     if (!isInput) {
       const lastRun = locals[locals.length - 1];
-      if (lastRun && lastRun.type === type) {
-        lastRun.count++;
-      } else locals.push({ type, count: 1 });
+      if (lastRun && lastRun.type === type) lastRun.count++;
+      else locals.push({ type, count: 1 });
     }
     return lastIdx++;
   };
   for (const i of fnNode.inputs) getNextId(i, true);
   const getNodeType = (node: Node): types.WasmType => {
     node = as(node, 'op');
-    let type: types.WasmType = node.type as types.WasmType;
-    if (node.type === 'u32') type = 'i32';
-    if (node.type === 'u64') type = 'i64';
-    if (node.type === 'u8x16') type = 'i8x16';
-    if (node.type === 'u16x8') type = 'i16x8';
-    if (node.type === 'u32x4') type = 'i32x4';
-    if (node.type === 'u64x2') type = 'i64x2';
-    // some simd instructions are generic, but we want types everywhere to know how to lower instructions:
-    // otherwise we will lower stuff to i64 only then to find out it was i32
-    if (
-      types.SIMDType.has(node.type) &&
-      ['store', 'load', 'and', 'xor', 'or', 'andnot', 'const', 'not', 'bitselect'].includes(node.op)
-    ) {
-      type = 'v128';
-    }
-    return type;
+    if (types.SIMDType.has(node.type) && V128_TAG_OPS.has(node.op)) return 'v128';
+    return WASM_U2I[node.type] || (node.type as types.WasmType);
   };
-
   const getNodeTag = (node: Node) => {
     if (node.kind !== 'op') return node.kind;
-    let type = getNodeType(node);
-    let op = node.op;
-    if (
-      ['shr', 'div', 'rem', 'lt', 'gt', 'le', 'ge', 'min', 'max'].includes(node.op) &&
-      types.IntType.has(node.type)
-    ) {
-      op += node.type.startsWith('i') ? '_s' : '_u';
-    }
+    const type = getNodeType(node);
+    const op =
+      SIGNED_TAG_OPS.has(node.op) && types.IntType.has(node.type)
+        ? `${node.op}_${node.type[0] === 'i' ? 's' : 'u'}`
+        : node.op;
     return `${type}.${op}`;
   };
+  const localGet = (id: number) => ({ TAG: 'local.get', data: BigInt(id) });
+  const localSet = (id: number) => ({ TAG: 'local.set', data: BigInt(id) });
+  const asInstrs = (instrs: Instr | Instr[]) => (Array.isArray(instrs) ? instrs : [instrs]);
+  const readsLocal = (instrs: Instr | Instr[], localId: number): boolean =>
+    Array.isArray(instrs)
+      ? instrs.some((op) => readsLocal(op, localId))
+      : instrs?.TAG === 'local.get' && Number(instrs.data) === localId;
   type Instr = any;
   const varIdx: Record<NodeIdx, number> = {};
   const callIdx: Record<NodeIdx, number[]> = {};
@@ -1123,26 +1171,21 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     return (weightMemo[idx] = res);
   };
   const isSameLocal = (instrs: Instr | Instr[], localId: number) => {
-    const list = Array.isArray(instrs) ? instrs : [instrs];
+    const list = asInstrs(instrs);
     return list.length === 1 && list[0]?.TAG === 'local.get' && Number(list[0].data) === localId;
   };
   const processNode = (idx: string) => {
-    const getArg = (arg: string, consume: boolean = true) => {
+    const getArg = (arg: string, consume: boolean = true): any => {
       if (useWasmTee && teeCache[arg]) return { TAG: 'local.tee_cache', idx: arg, at: idx };
-      const n = fn.ops.get(arg) as Node; // const n: utils.TreeNode<Node>
-      if (isOp(n, 'nodeOutput')) {
-        const sPass = slotPass[n.args[0]]?.[n.opts.pos];
+      const n = fn.ops.get(arg) as Node;
+      if (isOp(n, 'nodeOutput') || (isOp(n, 'arg') && n.opts.scope)) {
+        const scopeId = n.op === 'nodeOutput' ? n.args[0] : n.opts.scope;
+        const sPass = slotPass[scopeId]?.[n.opts.pos];
         if (sPass !== undefined) return getArg(sPass, false);
-        const outs = callIdx[n.args[0]];
-        if (!outs) throw new Error('nodeOutput: callIdx missing');
-        return { TAG: 'local.get', data: BigInt(outs[n.opts.pos]) };
-      }
-      if (isOp(n, 'arg') && n.opts.scope) {
-        const sPass = slotPass[n.opts.scope]?.[n.opts.pos];
-        if (sPass !== undefined) return getArg(sPass, false);
-        const outs = callIdx[n.opts.scope];
-        if (!outs) throw new Error('arg/scope: callIdx missing');
-        return { TAG: 'local.get', data: BigInt(outs[n.opts.pos]) };
+        const outs = callIdx[scopeId];
+        if (!outs)
+          throw new Error(`${n.op === 'nodeOutput' ? 'nodeOutput' : 'arg/scope'}: callIdx missing`);
+        return localGet(outs[n.opts.pos]);
       }
       if (isOp(n, 'const')) {
         let data = n.opts.value;
@@ -1158,9 +1201,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         if (consume) delete singleUsed[arg]; // will throw if used more than once!
         return res;
       }
-      if (varIdx[arg] !== undefined) {
-        return { TAG: 'local.get', data: BigInt(varIdx[arg]) };
-      }
+      if (varIdx[arg] !== undefined) return localGet(varIdx[arg]);
       throw new Error(`unknown arg=${arg}`);
     };
     const ops: any[] = [];
@@ -1323,106 +1364,11 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       }
       emitChunked(items, items.length);
     };
-    if (
-      isOp(
-        n,
-        'abs',
-        'sqrt',
-        'ceil',
-        'floor',
-        'trunc',
-        'nearest',
-        'isNaN',
-        'rotr',
-        'rotl',
-        'shr',
-        'shl',
-        'sub',
-        'not',
-        'div',
-        'rem',
-        // comparisons
-        'eqz',
-        'eq',
-        'ne',
-        'lt',
-        'gt',
-        'le',
-        'ge',
-        'neg',
-        'andnot',
-        'ctz',
-        'clz',
-        'popcnt',
-        // vectors
-        'bitselect',
-        //
-        'extend_i32_u',
-        'extend_i32_s',
-        'extend_low_i32x4_s',
-        'extend_low_i32x4_u',
-        'extend_high_i32x4_s',
-        'extend_high_i32x4_u',
-        'extend_low_i8x16_s',
-        'extend_low_i8x16_u',
-        'extend_high_i8x16_s',
-        'extend_high_i8x16_u',
-        'extend_low_i16x8_s',
-        'extend_low_i16x8_u',
-        'extend_high_i16x8_s',
-        'extend_high_i16x8_u',
-        'extmul_low_i8x16_s',
-        'extmul_low_i8x16_u',
-        'extmul_high_i8x16_s',
-        'extmul_high_i8x16_u',
-        'extmul_low_i16x8_s',
-        'extmul_low_i16x8_u',
-        'extmul_high_i16x8_s',
-        'extmul_high_i16x8_u',
-        'trunc_f32_s',
-        'trunc_f32_u',
-        'trunc_f64_s',
-        'trunc_f64_u',
-        'convert_i32_s',
-        'convert_i32_u',
-        'convert_i64_s',
-        'convert_i64_u',
-        'demote_f64',
-        'promote_f32',
-        'copysign',
-        // js only!
-        'low_big',
-        'high_big',
-        'join_big',
-        'splat',
-        'reinterpret_f32',
-        'reinterpret_i32',
-        'reinterpret_f64',
-        'reinterpret_f64_low',
-        'reinterpret_f64_high',
-        'reinterpret_i64'
-      )
-    )
-      ops.push({ TAG });
-    else if (isOp(n, 'wrap_i64')) ops.push({ TAG: `i32.wrap_i64` });
-    else if (isOp(n, 'shuffle')) ops.push({ TAG: `i8x16.${n.op}`, data: n.opts.pattern });
-    else if (isOp(n, 'swizzle')) ops.push({ TAG: `i8x16.${n.op}` });
-    else if (
-      isOp(
-        n,
-        'xor',
-        'or',
-        'and',
-        'add',
-        'mul',
-        'min',
-        'max',
-        'extmul_low_i32x4_u',
-        'extmul_low_i32x4_s',
-        'extmul_high_i32x4_u',
-        'extmul_high_i32x4_s'
-      )
-    ) {
+    if (isOp(n) && SIMPLE_INSTR_OPS.has(n.op)) ops.push({ TAG });
+    else if (isOp(n, 'wrap_i64')) ops.push({ TAG: 'i32.wrap_i64' });
+    else if (isOp(n, 'shuffle')) ops.push({ TAG: 'i8x16.shuffle', data: n.opts.pattern });
+    else if (isOp(n, 'swizzle')) ops.push({ TAG: 'i8x16.swizzle' });
+    else if (isOp(n) && VARIADIC_INSTR_OPS.has(n.op)) {
       if (scheduleVariadic) emitVariadicSchedule();
       else for (let i = 1; i < argIdxs.length; i++) ops.push({ TAG });
     } else if (isOp(n, 'select')) ops.push({ TAG: 'select' });
@@ -1434,46 +1380,35 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         const factor = vecLaneBytes / (n.opts.size / 8);
         return types.SIMDUtils.checkLane(types.lanesOf(n.type), n.opts.lane) * factor;
       };
+      const isI32 = n.type === 'i32' || n.type === 'u32';
+      const isI64 = n.type === 'i64' || n.type === 'u64';
+      const sz = n.opts.size;
+      const validNarrow =
+        (isI32 && (sz === 8 || sz === 16)) || (isI64 && (sz === 8 || sz === 16 || sz === 32));
       if (isOp(n, 'load')) {
         if (isVec && n.opts.lane !== undefined) {
-          if (!n.opts.size) throw new Error('no size on load_lane');
-          const src = getArg(n.opts.src);
-          pushOps(src);
-          ops.push({ TAG: `${TAG}${n.opts.size}_lane`, data: { lane: getLane(), mem: data } });
+          if (!sz) throw new Error('no size on load_lane');
+          pushOps(getArg(n.opts.src));
+          ops.push({ TAG: `${TAG}${sz}_lane`, data: { lane: getLane(), mem: data } });
         } else {
           let tag = TAG;
-          if (n.type === 'i32' && n.opts.size === 8) tag = 'i32.load8_s';
-          else if (['u32'].includes(n.type) && n.opts.size == 8) tag = 'i32.load8_u';
-          else if (['i32', 'u32'].includes(n.type) && n.opts.size == 32) tag = TAG;
-          else if (n.type === 'i32' && n.opts.size === 16) tag = 'i32.load16_s';
-          else if (n.type === 'u32' && n.opts.size === 16) tag = 'i32.load16_u';
-          else if (n.type === 'i64' && n.opts.size == 8) tag = 'i64.load8_s';
-          else if (n.type === 'u64' && n.opts.size == 8) tag = 'i64.load8_u';
-          else if (n.type === 'i64' && n.opts.size === 16) tag = 'i64.load16_s';
-          else if (n.type === 'u64' && n.opts.size === 16) tag = 'i64.load16_u';
-          else if (n.type === 'i64' && n.opts.size === 32) tag = 'i64.load32_s';
-          else if (n.type === 'u64' && n.opts.size === 32) tag = 'i64.load32_u';
+          if (validNarrow)
+            tag = `${isI32 ? 'i32' : 'i64'}.load${sz}_${n.type[0] === 'i' ? 's' : 'u'}`;
           else if (isVec && n.opts.splatLoad) tag = `v128.load${n.opts.splatLoad}_splat`;
-          else if (n.opts.size !== undefined)
-            throw new Error(`unknown size load: ${n.opts.size} (${n.type})`);
-          ops.push({ TAG: tag, data: data });
+          else if (sz !== undefined && !(isI32 && sz === 32))
+            throw new Error(`unknown size load: ${sz} (${n.type})`);
+          ops.push({ TAG: tag, data });
         }
-      } else if (n.op === 'store') {
+      } else {
         if (isVec && n.opts.lane !== undefined) {
-          if (!n.opts.size) throw new Error('no size on store_lane');
-          ops.push({ TAG: `${TAG}${n.opts.size}_lane`, data: { lane: getLane(), mem: data } });
+          if (!sz) throw new Error('no size on store_lane');
+          ops.push({ TAG: `${TAG}${sz}_lane`, data: { lane: getLane(), mem: data } });
         } else {
           let tag = TAG;
-          if (['i32', 'u32'].includes(n.type) && n.opts.size === 8) tag = 'i32.store8';
-          else if (['i32', 'u32'].includes(n.type) && n.opts.size === 16) tag = 'i32.store16';
-          else if (['i32', 'u32', 'f32'].includes(n.type) && n.opts.size === 32) tag = TAG;
-          else if (['i64', 'u64'].includes(n.type) && n.opts.size === 8) tag = 'i64.store8';
-          else if (['i64', 'u64'].includes(n.type) && n.opts.size === 16) tag = 'i64.store16';
-          else if (['i64', 'u64'].includes(n.type) && n.opts.size === 32) tag = 'i64.store32';
-          else if (n.opts.size !== undefined) {
-            throw new Error(`unknown size store: ${n.opts.size} (${n.type})`);
-          }
-          ops.push({ TAG: tag, data: data });
+          if (validNarrow) tag = `${isI32 ? 'i32' : 'i64'}.store${sz}`;
+          else if (sz !== undefined && !((isI32 || n.type === 'f32') && sz === 32))
+            throw new Error(`unknown size store: ${sz} (${n.type})`);
+          ops.push({ TAG: tag, data });
         }
         isVoid = true;
       }
@@ -1486,7 +1421,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         if (opts.lowerWasm) {
           // Node 22 V8 Liftoff miscompiles atomic ops (store/and/or/xor) when the effective
           // immediate offset (including a folded i32.const address) is >= 2^31.
-          const addrList = Array.isArray(addrOps) ? addrOps : [addrOps];
+          const addrList = asInstrs(addrOps);
           const isConstAddr = addrList.length === 1 && addrList[0].TAG === 'i32.const';
           const staticAddr = isConstAddr ? Number(addrList[0].data) >>> 0 : undefined;
           if (staticAddr !== undefined) {
@@ -1495,10 +1430,9 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
               // Split into two non-zero i32.consts + i32.add so Liftoff keeps the address in a
               // register instead of folding it back into a >= 2^31 immediate offset.
               const hi = 0x40000000;
-              const lo = (eff - hi) | 0;
               addrOps = [
                 { TAG: 'i32.const', data: BigInt(hi) },
-                { TAG: 'i32.const', data: BigInt(lo) },
+                { TAG: 'i32.const', data: BigInt((eff - hi) | 0) },
                 { TAG: 'i32.add' },
               ];
               data = { ...data, offset: 0 };
@@ -1515,18 +1449,14 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         pushOps(addrOps);
         for (let i = 1; i < argInstrs.length; i++) pushOps(argInstrs[i]);
       }
-      if (['atomic.fence', 'atomic.pause', 'atomic.notify'].includes(n.op)) {
-        ops.push({ TAG: n.op, data });
-      } else {
-        ops.push({ TAG, data });
-      }
+      ops.push({
+        TAG: ['atomic.fence', 'atomic.pause', 'atomic.notify'].includes(n.op) ? n.op : TAG,
+        data,
+      });
     } else if (isOp(n, 'extract_lane')) {
-      let tag = TAG;
-      if (n.type === 'i8x16' || n.type === 'u8x16') {
-        tag = `i8x16.extract_lane_${n.type.startsWith('i') ? 's' : 'u'}`;
-      } else if (n.type === 'i16x8' || n.type === 'u16x8') {
-        tag = `i16x8.extract_lane_${n.type.startsWith('i') ? 's' : 'u'}`;
-      }
+      const tag = ['i8x16', 'u8x16', 'i16x8', 'u16x8'].includes(n.type)
+        ? `${TAG}_${n.type[0] === 'i' ? 's' : 'u'}`
+        : TAG;
       ops.push({ TAG: tag, data: n.opts.lane });
     } else if (isOp(n, 'replace_lane')) {
       ops.push({ TAG, data: n.opts.lane });
@@ -1534,9 +1464,8 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       ops.push({ TAG: 'call', data: n.opts.name, opts: n.opts });
       const outIdx = [];
       for (let i = n.opts.outTypes.length - 1; i >= 0; i--) {
-        const type = n.opts.outTypes[i];
-        const setId = getNextId(type, false);
-        ops.push({ TAG: 'local.set', data: BigInt(setId) });
+        const setId = getNextId(n.opts.outTypes[i], false);
+        ops.push(localSet(setId));
         outIdx.unshift(setId);
       }
       callIdx[idx] = outIdx;
@@ -1584,10 +1513,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
             }
             return false;
           };
-          const readsLocal = (instrs: Instr | Instr[], localId: number): boolean => {
-            if (Array.isArray(instrs)) return instrs.some((op) => readsLocal(op, localId));
-            return instrs?.TAG === 'local.get' && Number(instrs.data) === localId;
-          };
           const hasDeferredRead = (localId: number): boolean => {
             for (const k in singleUsed) if (readsLocal(singleUsed[k], localId)) return true;
             for (const k in teeCache)
@@ -1632,8 +1557,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       }
       const saveState = (changed?: boolean[]) => {
         for (let i = outIdx.length - 1; i >= 0; i--) {
-          if (outIdx[i] < 0) continue;
-          if (!changed || changed[i]) ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
+          if (outIdx[i] >= 0 && (!changed || changed[i])) ops.push(localSet(outIdx[i]));
         }
       };
       // save arguments to state
@@ -1662,8 +1586,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       const pDepth = branchTarget(idx, n);
       const outIdx = callIdx[pDepth.idx];
       const len = n.args.length - (n.op === 'br_if' ? 1 : 0);
-      // getArg returns either one instruction or an instruction list; normalize before scans.
-      const asInstrs = (instrs: Instr | Instr[]) => (Array.isArray(instrs) ? instrs : [instrs]);
       const yieldInstrs = argInstrs.slice(0, len).map(asInstrs);
       const condInstr = n.op === 'br_if' ? asInstrs(argInstrs[argInstrs.length - 1]) : undefined;
       const changed = n.args
@@ -1676,8 +1598,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         );
       const saveBranchState = (values: any[]) => {
         for (let i = 0; i < outIdx.length; i++) if (changed[i]) pushOps(values[i]);
-        for (let i = outIdx.length - 1; i >= 0; i--)
-          if (changed[i]) ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
+        for (let i = outIdx.length - 1; i >= 0; i--) if (changed[i]) ops.push(localSet(outIdx[i]));
       };
       if (tailLoopBranch.has(idx)) {
         // Hoisted tail loop backedge: save state unconditionally (identical to fallthrough)
@@ -1709,10 +1630,9 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           if (condHazard) {
             const condTmp = getNextId('i32', false);
             pushOps(condInstr!);
-            ops.push({ TAG: 'local.set', data: BigInt(condTmp) });
+            ops.push(localSet(condTmp));
             saveBranchState(yieldInstrs);
-            ops.push({ TAG: 'local.get', data: BigInt(condTmp) });
-            ops.push({ TAG: 'br_if', data: _0n });
+            ops.push(localGet(condTmp), { TAG: 'br_if', data: _0n });
           } else {
             saveBranchState(yieldInstrs);
             pushOps(condInstr!);
@@ -1793,7 +1713,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         return [{ TAG: 'local.tee_src', idx }];
       }
       varIdx[idx] = setId;
-      ops.push({ TAG: 'local.set', data: BigInt(setId) });
+      ops.push(localSet(setId));
     }
     return ops;
   };
