@@ -16,8 +16,6 @@ import type {
 } from './types.ts'; // Can import only types here!
 import { aarray, type ND } from './utils.ts';
 
-/** Shift mask value used by integer shift operations. */
-export type ShiftMask = Val<'u32'>;
 type AddrDyn = Val<'u32'>;
 /** Static or dynamic wasm32 memory address. */
 export type Addr = number | Val<'u32'>;
@@ -58,7 +56,6 @@ export type GetOps<T extends TypeName, G = unknown> = Expand<
     ? {
         // virtual types
         pairCount?: number;
-        laneCount?: number;
         extractLane: (x: Val<T, G>, lane: number) => Val<ScalarOf<T>, G>;
         replaceLane: (x: Val<T, G>, lane: number, v: Val<ScalarOf<T>, G>) => Val<T, G>;
         shuffle: (a: Val<T, G>, b: Val<T, G>, pat: number[]) => Val<T, G>;
@@ -73,28 +70,6 @@ export type GetOps<T extends TypeName, G = unknown> = Expand<
     : {}) &
     OpsFnForType<T, Val<T, G>, Shift, Val<MaskType<T>, G>>
 >;
-
-// type StrUnion<T> = T extends string ? `${T}` : never;
-// type T1Ops = StrUnion<keyof GetOps<'u32'>>;
-
-/*
-type T1Ops =
-  | "swapEndianness" | "add" | "mul" | "sub" | "div" | "rem" | "min" | "max"
-  | "eq" | "ne" | "lt" | "gt" | "le" | "ge" | "eqz" | "and" | "or" | "xor"
-  | "andnot" | "not" | "clz" | "ctz" | "popcnt" | "shr" | "shl" | "rotr"
-  | "rotl" | "name" | "size" | "const" | "laneOffsets" | "select" | "to"
-  | "from" | "toN" | "fromN"
-*/
-//type T2Ops = StrUnion<keyof GetOps<'f64x4'>>;
-/*
-type T2Ops =
-  | "sub" | "name" | "select" | "const" | "eqz" | "eq" | "ne" | "lt" | "gt"
-  | "le" | "ge" | "abs" | "neg" | "ceil" | "floor" | "trunc" | "nearest"
-  | "sqrt" | "add" | "mul" | "div" | "min" | "max" | "copysign" | "shuffle"
-  | "splat" | "size" | "swapEndianness" | "rem" | "isNaN" | "laneOffsets"
-  | "to" | "from" | "toN" | "fromN" | "extractLane" | "replaceLane"
-  | "shuffleLanes" | "rol" | "ror" | "interleave" | "deinterleave"
-*/
 
 // Nested memory regions
 type AnySpecReal = ScalarSpec<TypeName, any> | StructSpec | ArraySpec;
@@ -231,11 +206,6 @@ export function array<T extends AnySpec, const S extends readonly number[]>(
     return (array as any)(t.type, { ...opts, ...t.opts }, ...sizes, ...t.sizes);
   return { kind: 'array', type: t, sizes, opts } as any;
 }
-
-/** Memory options plus an explicit integer width for low-level byte views. */
-export type MemoryOptsWidth = MemoryOpts & {
-  width: 8 | 16 | 32 | 64;
-};
 
 /** Any normalized top-level memory segment specification. */
 export type SegMeta = AnySpecReal;

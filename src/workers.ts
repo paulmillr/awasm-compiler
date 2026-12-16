@@ -157,6 +157,31 @@ export function addBatch(mod: Module, opts: CompilerOpts): Module<{}, {}> {
   return res as Module<{}, {}>;
 }
 
+function spinWaitCmd(f: any, cmd: any, ctrl: any, wbit: any, nwbit: any) {
+  const { u32, i64 } = f.types;
+  const curCmd = cmd.atomics.exchange(u32.const(0));
+  f.ifElse(u32.eqz(curCmd), [], () => {
+    const spinMax = ctrl[CTRL_SPIN].atomics.load();
+    f.ifElse(u32.ne(spinMax, u32.const(0)), [], () => {
+      f.forLoop(
+        [u32.const(0)],
+        (it: any) => u32.and(u32.lt(it, spinMax), u32.eqz(cmd.atomics.load())),
+        (it: any) => [u32.add(it, u32.const(1))],
+        (it: any) => [it],
+        'wspin'
+      );
+      f.brIf('main.loop', u32.ne(cmd.atomics.load(), u32.const(0)));
+    });
+    ctrl[CTRL_SLEEPING].atomics.or(wbit);
+    f.ifElse(u32.eqz(cmd.atomics.load()), [], () => {
+      cmd.atomics.wait(u32.const(0), i64.const(-1));
+    });
+    ctrl[CTRL_SLEEPING].atomics.and(nwbit);
+    f.br('main.loop');
+  });
+  return curCmd;
+}
+
 /**
  * Adds worker-thread coordination functions around batch functions.
  *
@@ -672,7 +697,7 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
       ['u32', 'u32', 'u32'],
       'void',
       (f: any, id: any, notifyOnly: any, doOnce: any) => {
-        const { u32, i64 } = f.types;
+        const { u32 } = f.types;
         const { workers, ctrl } = f.memory._worker;
         const wbit = u32.shl(u32.const(1), u32.toN('i32', id));
         const nwbit = u32.xor(wbit, u32.const(0xffffffff));
@@ -705,26 +730,7 @@ export function addThreads(mod: Module, opts: CompilerOpts): Module<WorkerMemory
                   [],
                   () => u32.const(1),
                   () => {
-                    const curCmd = cmd.atomics.exchange(u32.const(0));
-                    f.ifElse(u32.eqz(curCmd), [], () => {
-                      const spinMax = ctrl[CTRL_SPIN].atomics.load();
-                      f.ifElse(u32.ne(spinMax, u32.const(0)), [], () => {
-                        f.forLoop(
-                          [u32.const(0)],
-                          (it: any) => u32.and(u32.lt(it, spinMax), u32.eqz(cmd.atomics.load())),
-                          (it: any) => [u32.add(it, u32.const(1))],
-                          (it: any) => [it],
-                          'wspin'
-                        );
-                        f.brIf('main.loop', u32.ne(cmd.atomics.load(), u32.const(0)));
-                      });
-                      ctrl[CTRL_SLEEPING].atomics.or(wbit);
-                      f.ifElse(u32.eqz(cmd.atomics.load()), [], () => {
-                        cmd.atomics.wait(u32.const(0), i64.const(-1));
-                      });
-                      ctrl[CTRL_SLEEPING].atomics.and(nwbit);
-                      f.br('main.loop');
-                    });
+                    const curCmd = spinWaitCmd(f, cmd, ctrl, wbit, nwbit);
                     runJob(curCmd);
                   },
                   'main'
@@ -759,11 +765,6 @@ function genPool(_opts: CompilerOpts) {
     .importFn('workerProcess', ['u32', 'u32'], [], (id, modId) => {
       if (!registry[modId]) throw new Error('unknown modId');
       registry[modId].exports.initWorker(id, 0, 1);
-    })
-    .fn('registryInfo', ['u32'], ['u32', 'u32'], (f, id) => {
-      const pending = f.memory.registry[id].pending.atomics.load();
-      const installed = f.memory.registry[id].installed.atomics.load();
-      return [pending, installed];
     })
     .importFn('workerNotify', ['u32', 'u32'], 'void', (id, modId) => {
       if (!registry[modId]) throw new Error('unknown cmd');
@@ -811,7 +812,7 @@ function genPool(_opts: CompilerOpts) {
       });
     })
     .fn('initWorker', ['u32'], 'void', (f, id) => {
-      const { u32, i64 } = f.types;
+      const { u32 } = f.types;
       const { workers, ctrl } = (f.memory as any)._worker;
       const wbit = u32.shl(u32.const(1), u32.toN('i32', id));
       const nwbit = u32.xor(wbit, u32.const(0xffffffff));
@@ -829,26 +830,7 @@ function genPool(_opts: CompilerOpts) {
             [],
             () => u32.const(1),
             () => {
-              const curCmd = cmd.atomics.exchange(u32.const(0));
-              f.ifElse(u32.eqz(curCmd), [], () => {
-                const spinMax = ctrl[CTRL_SPIN].atomics.load();
-                f.ifElse(u32.ne(spinMax, u32.const(0)), [], () => {
-                  f.forLoop(
-                    [u32.const(0)],
-                    (it) => u32.and(u32.lt(it, spinMax), u32.eqz(cmd.atomics.load())),
-                    (it) => [u32.add(it, u32.const(1))],
-                    (it) => [it],
-                    'wspin'
-                  );
-                  f.brIf('main.loop', u32.ne(cmd.atomics.load(), u32.const(0)));
-                });
-                ctrl[CTRL_SLEEPING].atomics.or(wbit);
-                f.ifElse(u32.eqz(cmd.atomics.load()), [], () => {
-                  cmd.atomics.wait(u32.const(0), i64.const(-1));
-                });
-                ctrl[CTRL_SLEEPING].atomics.and(nwbit);
-                f.br('main.loop');
-              });
+              const curCmd = spinWaitCmd(f, cmd, ctrl, wbit, nwbit);
               f.ifElse(u32.eq(curCmd, u32.const(1)), [], () => {
                 const pendingInstall = f.memory.registry[id].pending.atomics.load();
                 f.brIf('main.loop', u32.eqz(pendingInstall));
@@ -1010,17 +992,10 @@ function initWorkers(limit = 32) {
         };
       } else {
         let NodeWorker;
-        try {
-          // Avoid bundlers stuff
-          NodeWorker = new Function('return req'+'uire("node:worker_threads").Worker')()
-        } catch {}
-        if (!NodeWorker) {
-          try { NodeWorker = (await import('node:worker_threads')).Worker; }
-          catch {}
-        }
+        try { NodeWorker = (await import('node:worker_threads')).Worker; }
+        catch {}
         if (NodeWorker) {
-          // Node ESM eval workers lack require(); parentPort comes from import fallback.
-          initWorker = ()=>new NodeWorker("(typeof require==='function' ? Promise.resolve(require('node:worker_threads')) : import('node:worker_threads')).then(({ parentPort }) => ("+workerSrc+")(parentPort));", { eval: true });
+          initWorker = ()=>new NodeWorker("import('node:worker_threads').then(({ parentPort }) => ("+workerSrc+")(parentPort));", { eval: true });
         }
       }
       while (workers.length < W-1) {

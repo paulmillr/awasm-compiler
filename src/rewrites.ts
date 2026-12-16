@@ -178,20 +178,6 @@ function loweringUtils(
   const virt = createVirtual;
   const mapPrev = (values: NodeIdx[]) => mapPrevChanged(values).res;
 
-  function expandVirtual(lst: NodeIdx[]) {
-    let changed = false;
-    const res = [];
-    for (let i = 0; i < lst.length; i++) {
-      const o = lst[i];
-      const oNode = fn.ops.get(o);
-      if (oNode.kind === 'op' && isVirtual(oNode)) {
-        res.push(...oNode.args);
-        changed = true;
-      } else res.push(o);
-    }
-    return { res, changed };
-  }
-
   function mapBlocks(): FnOp | undefined {
     let changed = false;
     if (node.kind === 'op' && memoryAndControlOps.includes(node.op)) {
@@ -231,7 +217,7 @@ function loweringUtils(
       }
       // note: we can do this only after processing all childrens, which means next iteration
       if (node.args.length !== node.outputs.length) {
-        const { res: newOutputs, changed } = expandVirtual(node.outputs);
+        const { res: newOutputs, changed } = mapPrevChanged(node.outputs);
         if (changed) {
           node.outputs = newOutputs;
           return fn.byIdx(idx);
@@ -268,7 +254,7 @@ function loweringUtils(
         }
       }
     } else if (isOp(node, 'br', 'br_if')) {
-      const { res: newArgs, changed } = expandVirtual(node.args);
+      const { res: newArgs, changed } = mapPrevChanged(node.args);
       if (changed) {
         node.args = newArgs;
         return fn.byIdx(idx);
@@ -364,11 +350,14 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
       mapPrev,
       mapBlocks,
       skipNode,
+      elemwiseVirtual,
       virt,
     } = loweringUtils(fn, node, args, idx, getLowerType, isVirt, createVirtual);
 
     const mb = mapBlocks();
     if (mb) return mb;
+    if (bits === 64 && isOp(node, 'atomic.wait'))
+      throw new Error('atomics are not supported in JS backend: atomic.wait');
     if (bits === 64 && isOp(node, 'wrap_i64')) {
       return prev[0]![0];
     }
@@ -446,8 +435,6 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
       const h = fn.op(low, 'high_big', [raw]);
       return virt(node.type, [l, h]);
     }
-    if (bits === 64 && isOp(node, 'atomic.wait') && prev[2])
-      return fn.op(node.type, 'atomic.wait', [args[0], args[1], ...prev[2]], node.opts);
     if (skipNode()) return undefined;
     node = as(node, 'op');
 
@@ -496,7 +483,7 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
     const bitMask = constOf(LT, bits - 1);
     const wordConst = constOf(LT, wordBits);
     const pairOf = (i: number) => prev[i];
-    const widenArg = (i: number, mode: 'add' | 'arith' | 'store') => {
+    const widenArg = (i: number, mode: 'add' | 'arith' | 'store' | 'bit') => {
       const arg = args[i];
       const argType = as(fn.ops.get(arg.idx), 'op').type;
       // u128 div emits 32-bit booleans used in u64 sub/mul arithmetic.
@@ -504,7 +491,17 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
         return [arg, zero];
       if (argType === 'i32' && node.type === 'i64')
         return [arg, opS('shr', [arg, constOf(LT, 31)])];
-      if (mode === 'add' && argType === node.type && (node.type === 'u64' || node.type === 'i64')) {
+      if (
+        (mode === 'store' || mode === 'bit') &&
+        (argType === 'u64' || argType === 'i64') &&
+        (node.type === 'u64' || node.type === 'i64')
+      )
+        return (fn.types as any)[argType].to(LT, arg);
+      if (
+        (mode === 'add' || mode === 'bit') &&
+        argType === node.type &&
+        (node.type === 'u64' || node.type === 'i64')
+      ) {
         const argNode = as(fn.ops.get(arg.idx), 'op');
         if (argNode.op === 'cast' && (argNode.opts.from === 'u32' || argNode.opts.from === 'i32')) {
           const src = fn.byIdx(argNode.args[0]);
@@ -512,12 +509,6 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
           return [src, opS('shr', [src, constOf(LT, 31)])];
         }
       }
-      if (
-        mode === 'store' &&
-        (argType === 'u64' || argType === 'i64') &&
-        (node.type === 'u64' || node.type === 'i64')
-      )
-        return (fn.types as any)[argType].to(LT, arg);
       return;
     };
 
@@ -671,68 +662,32 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
           const sR = opLT('and', [opLT('sub', [zero, s0]), bitMask]);
           return virt(node.type, rotrDyn(sR));
         }
-        if (node.op === 'shl') {
+        if (node.op === 'shl' || node.op === 'shr') {
           const s0 = opLT('and', [s, bitMask]);
           const k = opLT('and', [s0, wordMask]);
           const inv = opLT('sub', [wordConst, k]);
           const hi =
             wordBits === 32 ? opU('shr', [s0, constOf(LT, 5)]) : opLT('ge', [s0, wordConst]);
           const is0 = opLT('eqz', [s0]);
-
-          const H0 = opLT('or', [opLT('shl', [h, k]), opU('shr', [l, inv])]);
-          const L0 = opLT('shl', [l, k]);
-
-          const H1 = opLT('shl', [l, k]);
-          const L1 = zero;
-
-          let H = opLT('select', [H1, H0, hi]);
-          let L = opLT('select', [L1, L0, hi]);
-
-          H = opLT('select', [h, H, is0]);
-          L = opLT('select', [l, L, is0]);
-          return virt(node.type, [L, H]);
-        }
-        if (node.op === 'shr' && !isSigned) {
-          const s0 = opLT('and', [s, bitMask]);
-          const k = opLT('and', [s0, wordMask]);
-          const inv = opLT('sub', [wordConst, k]);
-          const hi =
-            wordBits === 32 ? opU('shr', [s0, constOf(LT, 5)]) : opLT('ge', [s0, wordConst]);
-          const is0 = opLT('eqz', [s0]);
-
-          const H0 = opU('shr', [h, k]);
-          const L0 = opLT('or', [opU('shr', [l, k]), opLT('shl', [h, inv])]);
-
-          const H1 = zero;
-          const L1 = opU('shr', [h, k]);
-
-          let H = opLT('select', [H1, H0, hi]);
-          let L = opLT('select', [L1, L0, hi]);
-
-          H = opLT('select', [h, H, is0]);
-          L = opLT('select', [l, L, is0]);
-          return virt(node.type, [L, H]);
-        }
-        if (node.op === 'shr' && isSigned) {
-          const s0 = opLT('and', [s, bitMask]);
-          const k = opLT('and', [s0, wordMask]);
-          const inv = opLT('sub', [wordConst, k]);
-          const hi =
-            wordBits === 32 ? opU('shr', [s0, constOf(LT, 5)]) : opLT('ge', [s0, wordConst]);
-          const is0 = opLT('eqz', [s0]);
-
-          const H0 = opS('shr', [h, k]);
-          const L0 = opLT('or', [opU('shr', [l, k]), opLT('shl', [h, inv])]);
-
-          const sign = opS('shr', [h, constOf(LT, wordBits - 1)]);
-          const H1 = sign;
-          const L1 = opS('shr', [h, k]);
-
-          let H = opLT('select', [H1, H0, hi]);
-          let L = opLT('select', [L1, L0, hi]);
-
-          H = opLT('select', [h, H, is0]);
-          L = opLT('select', [l, L, is0]);
+          let H0: FnOp, L0: FnOp, H1: FnOp, L1: FnOp;
+          if (node.op === 'shl') {
+            H0 = opLT('or', [opLT('shl', [h, k]), opU('shr', [l, inv])]);
+            L0 = opLT('shl', [l, k]);
+            H1 = opLT('shl', [l, k]);
+            L1 = zero;
+          } else if (!isSigned) {
+            H0 = opU('shr', [h, k]);
+            L0 = opLT('or', [opU('shr', [l, k]), opLT('shl', [h, inv])]);
+            H1 = zero;
+            L1 = opU('shr', [h, k]);
+          } else {
+            H0 = opS('shr', [h, k]);
+            L0 = opLT('or', [opU('shr', [l, k]), opLT('shl', [h, inv])]);
+            H1 = opS('shr', [h, constOf(LT, wordBits - 1)]);
+            L1 = opS('shr', [h, k]);
+          }
+          const H = opLT('select', [h, opLT('select', [H1, H0, hi]), is0]);
+          const L = opLT('select', [l, opLT('select', [L1, L0, hi]), is0]);
           return virt(node.type, [L, H]);
         }
         throw new Error('unknown shift op/type');
@@ -804,53 +759,8 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
         throw new Error('unknown rotate op');
       }
     } else if (isOp(node, 'xor', 'not', 'and', 'or', 'andnot')) {
-      const widenArg = (i: number) => {
-        const arg = args[i];
-        const argType = as(fn.ops.get(arg.idx), 'op').type;
-        if (argType === 'u32' && node.type === 'u64') return [arg, zero];
-        if (argType === 'i32' && node.type === 'i64')
-          return [arg, opS('shr', [arg, constOf(LT, 31)])];
-        if (
-          (argType === 'u64' || argType === 'i64') &&
-          (node.type === 'u64' || node.type === 'i64')
-        )
-          return (fn.types as any)[argType].to(LT, arg);
-        if (argType === node.type && (node.type === 'u64' || node.type === 'i64')) {
-          const argNode = as(fn.ops.get(arg.idx), 'op');
-          if (
-            argNode.op === 'cast' &&
-            (argNode.opts.from === 'u32' || argNode.opts.from === 'i32')
-          ) {
-            const src = fn.byIdx(argNode.args[0]);
-            if (argNode.opts.from === 'u32') return [src, zero];
-            return [src, opS('shr', [src, constOf(LT, 31)])];
-          }
-        }
-        return;
-      };
-      const pairs = args.map((_i, j) => pairOf(j) || widenArg(j));
-      if (pairs.some((p) => !p)) throw new Error('elemwiseVirtual: no split operands provided');
-      const loType = getLowerType(node.type);
-      if (!loType) throw new Error('elemwiseVirtual: no lower type for ' + node.type);
-      const firstSplit = pairs.find(Boolean);
-      if (!firstSplit) {
-        console.error('lowerU64/no-split', fn.ops.format());
-        throw new Error('elemwiseVirtual: no split operands provided');
-      }
-      const parts = firstSplit.length;
-      for (const p of pairs)
-        if (p && p.length !== parts) throw new Error('elemwiseVirtual: arity mismatch');
-      const outParts: FnOp[] = new Array(parts);
-      const opts = utils.deepClone(node.opts);
-      for (let k = 0; k < parts; k++) {
-        const ops: FnOp[] = new Array(args.length);
-        for (let j = 0; j < args.length; j++) {
-          const pj = pairs[j];
-          ops[j] = pj ? pj[k] : args[j];
-        }
-        outParts[k] = fn.op(loType, node.op, ops, opts);
-      }
-      return virt(node.type, outParts);
+      for (let j = 0; j < args.length; j++) if (!prev[j]) prev[j] = widenArg(j, 'bit');
+      return elemwiseVirtual();
     } else if (isOp(node, 'add')) {
       // Gather pairs
       const pairs = node.args.map((i, j) => {
@@ -890,16 +800,8 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
       const B = pairOf(1) || widenArg(1, 'arith');
       if (!A || !B) throw new Error('sub: missing prev pair for args');
       const diffL = opLT('sub', [A[0], B[0]]);
-      // borrow = ((~A.l & B.l) | (~(A.l ^ B.l) & diffL)) >>> 31
-      const notA = opLT('xor', [A[0], neg1]);
-      const axb = opLT('xor', [A[0], B[0]]);
-      const notAxB = opLT('xor', [axb, neg1]);
-      const t0 = opLT('and', [notA, B[0]]);
-      const t1 = opLT('and', [notAxB, diffL]);
-      const t = opLT('or', [t0, t1]);
-      const borrow = cast(LT, opU('shr', [t, constOf(LT, wordBits - 1)])); // 0 or 1
-      const diffH0 = opLT('sub', [A[1], B[1]]);
-      const diffH = opLT('sub', [diffH0, borrow]);
+      const borrow = toLT(opU('lt', [A[0], B[0]]));
+      const diffH = opLT('sub', [opLT('sub', [A[1], B[1]]), borrow]);
       return virt(node.type, [diffL, diffH]);
     } else if (isOp(node, 'neg')) {
       const A = pairOf(0);
@@ -1263,21 +1165,6 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
         };
         return virt(node.type, [swap32(A[1]), swap32(A[0])]);
       }
-      if (bits === 128 && !_opts.lowerU64) {
-        if (!_opts.lowerSIMD) {
-          const LT_T = fn.types[lowType] as GetOpsFnOp<any>;
-          return virt(node.type, [LT_T.swapEndianness(A[1]), LT_T.swapEndianness(A[0])]);
-        }
-        const U64 = fn.types.u64;
-        const swap64 = (x: FnOp) => {
-          const m8 = U64.const(0x00ff00ff00ff00ffn);
-          const m16 = U64.const(0x0000ffff0000ffffn);
-          const s1 = U64.or(U64.shl(U64.and(x, m8), 8), U64.and(U64.shr(x, 8), m8));
-          const s2 = U64.or(U64.shl(U64.and(s1, m16), 16), U64.and(U64.shr(s1, 16), m16));
-          return U64.rotr(s2, 32);
-        };
-        return virt(node.type, [swap64(A[1]), swap64(A[0])]);
-      }
       return virt(node.type, [
         fn.op(lowType, 'swapEndianness', [A[1]]),
         fn.op(lowType, 'swapEndianness', [A[0]]),
@@ -1589,7 +1476,6 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
       if (cond) return fn.op(node.type, node.op, [args[0], args[1], cond], node.opts);
     }
     if (optimizerLeaves.has(node.op)) return;
-    if (isOp(node, 'virtualPairs', 'virtualPairsArg', 'virtualMask')) return;
     if (node.op.includes('atomic')) return;
     const boolCmp = boolConstCmp(node, args);
     if (boolCmp) return boolCmp;
@@ -1685,8 +1571,7 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
       return fn.types[outType].const(value);
     };
     // all args constant
-    const noExec: string[] = [];
-    if (args.every(isConst) && !noExec.includes(node.op)) return exec(args);
+    if (args.every(isConst)) return exec(args);
     if (isOp(node, 'shl', 'shr', 'rotl', 'rotr') && args.length === 2 && isConst(args[1])) {
       // Constant-aware n-grams exposed zero shifts after variadic neutral folding had already run.
       if (getConst(args[1]) == 0) return args[0];
@@ -1730,12 +1615,7 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
       }
     }
     // extmul instead of mul when possible
-    if (
-      node.op === 'mul' &&
-      node.args.length === 2 &&
-      ['u64x2', 'i64x2'].includes(node.type) &&
-      opts.optExtMul
-    ) {
+    if (node.op === 'mul' && node.args.length === 2 && ['u64x2', 'i64x2'].includes(node.type)) {
       const T = fn.types[node.type] as GetOpsFnOp<any>;
       const coder = types.TypeCoders[node.type];
       const isMask32 = (idx: string) => {
@@ -1824,42 +1704,14 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
             c == -1
           )
             return T.neg(A());
-          // a / 1 = a
-          if (isOp(node, 'div') && c == 1) return A();
-          if (isOp(node, 'div') && types.SignedType.has(node.type) && c == -1) return T.neg(A());
-          // a % 1 = 0
-          if (isOp(node, 'rem') && c == 1) return T.const(0);
-          if (isOp(node, 'rem') && types.SignedType.has(node.type) && c == -1) return T.const(0);
-
-          if (types.IntType.has(node.type)) {
+          if (isOp(node, 'mul') && types.IntType.has(node.type)) {
             const abs = c < 0 ? -c : c;
             if (isPow2(BigInt(abs))) {
               const k = ctzBig(BigInt(abs));
-              const mask = (_1n << BigInt(k)) - _1n;
-              if (isOp(node, 'mul')) {
-                if (types.SignedType.has(node.type) && c < 0) return T.neg(T.shl(A(), k));
-                else if (c > 0) return T.shl(A(), k);
-              }
-              if (isOp(node, 'div', 'rem')) {
-                if (types.SignedType.has(node.type)) {
-                  // signed, trunc-toward-zero: q = (a + ((a >> (W-1)) & (2^k-1))) >> k
-                  const a = A();
-                  const W = types.Width64.has(node.type) ? 64 : 32;
-                  const sign = T.shr(a, W - 1); // 0 or -1 (arith shift)
-                  const bias = T.and(sign, T.const(mask)); // 0..(2^k-1)
-                  const qabs = T.shr(T.add(a, bias), k); // trunc(a / 2^k)
-                  if (isOp(node, 'div')) return c < 0 ? T.neg(qabs) : qabs;
-                  // r = a - qabs * 2^k ; divisor sign doesn't matter for remainder
-                  else return T.sub(a, T.shl(qabs, k));
-                } else {
-                  // unsigned: a / 2^k = a >> k ; a % 2^k = a & (2^k-1)
-                  if (isOp(node, 'div')) return T.shr(A(), k);
-                  return T.and(A(), T.const(mask));
-                }
-              }
+              if (types.SignedType.has(node.type) && c < 0) return T.neg(T.shl(A(), k));
+              if (c > 0) return T.shl(A(), k);
             }
           }
-          //console.log('Variadic op', node.op, c, c == 0);
         }
       }
     }
@@ -2051,8 +1903,6 @@ export function lowerSIMD(
         'ctz',
         'clz',
         'popcnt',
-        'div',
-        'rem',
         'copysign',
         'min',
         'max',
@@ -2255,30 +2105,8 @@ export function lowerSIMD(
       }
       return virt(node.type, nodePrev);
     } else if (
-      node.op === 'extend_low_i8x16_s' ||
-      node.op === 'extend_low_i8x16_u' ||
-      node.op === 'extend_high_i8x16_s' ||
-      node.op === 'extend_high_i8x16_u' ||
-      node.op === 'extend_low_i16x8_s' ||
-      node.op === 'extend_low_i16x8_u' ||
-      node.op === 'extend_high_i16x8_s' ||
-      node.op === 'extend_high_i16x8_u' ||
-      node.op === 'extend_low_i32x4_s' ||
-      node.op === 'extend_low_i32x4_u' ||
-      node.op === 'extend_high_i32x4_s' ||
-      node.op === 'extend_high_i32x4_u' ||
-      node.op === 'extmul_low_i8x16_s' ||
-      node.op === 'extmul_low_i8x16_u' ||
-      node.op === 'extmul_high_i8x16_s' ||
-      node.op === 'extmul_high_i8x16_u' ||
-      node.op === 'extmul_low_i16x8_s' ||
-      node.op === 'extmul_low_i16x8_u' ||
-      node.op === 'extmul_high_i16x8_s' ||
-      node.op === 'extmul_high_i16x8_u' ||
-      node.op === 'extmul_low_i32x4_s' ||
-      node.op === 'extmul_low_i32x4_u' ||
-      node.op === 'extmul_high_i32x4_s' ||
-      node.op === 'extmul_high_i32x4_u'
+      (node.op.startsWith('extend_') || node.op.startsWith('extmul_')) &&
+      (node.op.includes('i8x16') || node.op.includes('i16x8') || node.op.includes('i32x4'))
     ) {
       const p = prev[0];
       const p2 = prev[1];
@@ -2844,8 +2672,6 @@ export function lowerVirtualSIMDMask(fn: ModuleGraph, _opts?: CompilerOpts): Rew
     const nativeType = types.minSimdType(laneType);
     const typeAlign = utils.wasmAlign(types.sizeof(node.type));
     if (node.op === 'load') {
-      const T = (fn.types as any)[node.type];
-      if (T.maskCount === undefined) return;
       if (node.opts.lane !== undefined) {
         // per lane is same, we just lower type
         return fn.op(nativeType, 'load', [args[0]], {
@@ -2939,7 +2765,7 @@ export function lowerVirtualSIMDMask(fn: ModuleGraph, _opts?: CompilerOpts): Rew
  * lowerPattern(new ModuleGraph('demo', {}, new Module('demo'), {}));
  * ```
  */
-export function lowerPattern(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
+export function lowerPattern(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
   function isswapEndianness(lst: number[]) {
     if (lst[0] !== lst.length - 1) return false;
     for (let i = 1; i < lst.length; i++) {
@@ -2954,7 +2780,7 @@ export function lowerPattern(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite 
     return true;
   }
   return (node, args, idx) => {
-    if (node.kind === 'op' && node.op === 'store' && opts.patternMemoryEndianess) {
+    if (node.kind === 'op' && node.op === 'store') {
       const value = as(fn.ops.get(args[1].idx), 'op');
       if (value.op !== 'pattern') return;
       if (value.args.length !== 1) throw new Error('lowerPattern: multiple args (store)');
@@ -2971,7 +2797,7 @@ export function lowerPattern(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite 
       throw new Error('lowerPattern: multiple args (load)');
     }
     if (isDirect(node.opts.pattern) && args.length === 1) return args[0];
-    if (opts.patternMemoryEndianess && args.length === 1) {
+    if (args.length === 1) {
       const arg = as(fn.ops.get(args[0].idx), 'op');
       if (arg.op === 'load') {
         if (arg.type !== node.type) throw new Error('lowerPattern: type mismatch');
@@ -3362,18 +3188,6 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
     return;
   };
 }
-/*
-Lower copysign:
-;; stack: a b
-f32x4.abs        ;; absA
-i32x4.splat 0x80000000
-v128.bitselect   ;; (b & signMask) | (absA & ~signMask)
-
-
-absA = f32x4.abs(a) (clears sign bit, preserves payload bits)
-signMask = i32x4.splat(0x80000000)
-res = v128.bitselect(b, absA, signMask)
-*/
 
 /**
  * Implement generic 'shuffle'-like pattern on scalars.  Mostly quick hack for runtime typeMod.

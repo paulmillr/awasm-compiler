@@ -99,10 +99,6 @@ export function wasmAlign(addr: number): number {
  * ```
  */
 export function deepClone<T>(value: T): T {
-  // if (Array.isArray(value)) return value.map(deepClone) as T;
-  // if (typeof value === 'object' && value !== null)
-  //   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, deepClone(v)])) as T;
-  // return value;
   if (isBytes(value)) return value.slice() as T;
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) {
@@ -331,67 +327,49 @@ export const Shape = <T>(isVal: (val: unknown) => val is T): ShapeCoder<T> => {
     throw new TypeError(`"isVal" expected function, got type=${typeof isVal}`);
   const isPlain = (o: unknown): o is Record<string, unknown> =>
     !!o && Object.getPrototypeOf(o) === Object.prototype;
-  type Flat = T[];
-  type Collapsed = { shape: unknown; flat: Flat };
+  const mapContainer = (x: unknown, fn: (v: unknown) => unknown): unknown => {
+    if (Array.isArray(x)) return x.map(fn);
+    if (!isPlain(x)) return undefined;
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(x)) out[k] = fn(x[k]);
+    return out;
+  };
   return {
-    decode<S>(input: S): Collapsed {
-      const flat: Flat = [];
-      const walkShape = (x: unknown): unknown => {
-        if (isVal(x)) {
-          const i = flat.length;
-          flat.push(x);
-          return i;
-        }
-        if (Array.isArray(x)) return x.map(walkShape);
-        if (isPlain(x)) {
-          const out: Record<string, unknown> = {};
-          for (const k of Object.keys(x)) out[k] = walkShape((x as any)[k]);
-          return out;
-        }
-        // Non-plain object that wasn't accepted by isVal -> force explicit decision
+    decode<S>(input: S) {
+      const flat: T[] = [];
+      const walk = (x: unknown): unknown => {
+        if (isVal(x)) return flat.push(x) - 1;
+        const mapped = mapContainer(x, walk);
+        if (mapped !== undefined) return mapped;
         if (x && typeof x === 'object')
           throw new Error(
             `Unsupported container (not plain obj/array) at ${Object.prototype.toString.call(x)}; make isVal accept it to treat as leaf.`
           );
-        // Primitives not accepted by isVal
         throw new Error(`Value not accepted by isVal: ${String(x)}`);
       };
-      return { shape: walkShape(input), flat };
+      return { shape: walk(input), flat };
     },
     encode<S>(shape: unknown, flat: readonly T[]): S {
       aarray(flat, 'flat');
-      const walkShape = (s: unknown): unknown => {
+      const walk = (s: unknown): unknown => {
         if (typeof s === 'number' && Number.isInteger(s)) {
           if (s < 0 || s >= flat.length) throw new Error(`Index out of range: ${s}`);
           return flat[s];
         }
-        if (Array.isArray(s)) return s.map(walkShape);
-        if (isPlain(s)) {
-          const out: Record<string, unknown> = {};
-          for (const k of Object.keys(s)) out[k] = walkShape((s as any)[k]);
-          return out;
-        }
+        const mapped = mapContainer(s, walk);
+        if (mapped !== undefined) return mapped;
         throw new Error('Shape contains unsupported node (expect number/array/plain-object).');
       };
-      return walkShape(shape) as S;
+      return walk(shape) as S;
     },
     validate(shape: unknown, candidate: unknown): boolean {
       const v = (s: unknown, c: unknown): boolean => {
         if (typeof s === 'number' && Number.isInteger(s)) return isVal(c);
-        if (Array.isArray(s)) {
-          if (!Array.isArray(c) || s.length !== c.length) return false;
-          for (let i = 0; i < s.length; i++) if (!v(s[i], c[i])) return false;
-          return true;
-        }
-        if (isPlain(s)) {
-          if (!isPlain(c)) return false;
-          const ks = Object.keys(s),
-            kc = Object.keys(c);
-          if (ks.length !== kc.length) return false;
-          for (const k of ks) if (!kc.includes(k) || !v((s as any)[k], (c as any)[k])) return false;
-          return true;
-        }
-        return false;
+        if (Array.isArray(s))
+          return Array.isArray(c) && s.length === c.length && s.every((x, i) => v(x, c[i]));
+        if (!isPlain(s) || !isPlain(c)) return false;
+        const ks = Object.keys(s);
+        return ks.length === Object.keys(c).length && ks.every((k) => k in c && v(s[k], c[k]));
       };
       return v(shape, candidate);
     },
@@ -400,24 +378,16 @@ export const Shape = <T>(isVal: (val: unknown) => val is T): ShapeCoder<T> => {
 
 type PathDecoded = { path: number[]; mask: number };
 type PathParent = { parent: string; current: number; mask: number };
-type PathScan = { split: number; mask: number };
 type PathAPI = {
-  cache: {
-    decode: Map<string, PathDecoded>;
-    parent: Map<string, PathParent>;
-    noFlags: Map<string, string>;
-  };
+  cache: { decode: Map<string, PathDecoded>; parent: Map<string, PathParent> };
   encode(path: number[], mask?: number): string;
   _encode(path: number[], mask?: number): string;
-  _scanSuffix(token: string): PathScan;
-  _setFlagsOnBase(base: string, mask: number): string;
-  _base(token: string): string;
   _depth(token: string): number;
   _hasFlag(token: string, flag: string): boolean;
   decode(token: string): PathDecoded;
   getFlags(flags: string[]): number;
   addFlags(token: string, toAdd?: number): string;
-  stripFlags(token: string, remove?: Iterable<string>): string;
+  stripFlags(token: string): string;
   parent(token: string): PathParent;
   cmp(a: string, b: string): number;
   merge(...args: string[]): Set<string>;
@@ -425,7 +395,6 @@ type PathAPI = {
   mapParent(oldParent: string, newParent: string, child: string): string;
   normDepth(cur: string, n: string): string;
   addFlagsFrom(idx: string, from: string): string;
-  cleanCache(): void;
 };
 
 /**
@@ -438,31 +407,19 @@ type PathAPI = {
  * ```
  */
 export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
-  // TODO: Those are unbound, works for now, worth cleaning after
   cache: {
     decode: /* @__PURE__ */ new Map() as Map<string, PathDecoded>,
     parent: /* @__PURE__ */ new Map() as Map<string, PathParent>,
-    noFlags: /* @__PURE__ */ new Map() as Map<string, string>,
   },
-  _encode(path: number[], mask: number = 0): string {
+  _encode(path: number[], mask = 0): string {
     const base = path.join('.');
     return mask & 1 ? `${base}w` : base;
   },
-  encode(path: number[], mask: number = 0): string {
+  encode(path: number[], mask = 0): string {
     if (!Array.isArray(path)) throw new Error('Path.encode: path must be non-empty number[]');
     for (const n of path)
       if (!Number.isSafeInteger(n) || n < 0) throw new Error('Path.encode: bad segment');
     return this._encode(path, mask);
-  },
-  _scanSuffix(token: string): { split: number; mask: number } {
-    if (token.endsWith('w')) return { split: token.length - 1, mask: 1 };
-    return { split: token.length, mask: 0 };
-  },
-  _setFlagsOnBase(base: string, mask: number): string {
-    return mask & 1 ? `${base}w` : base;
-  },
-  _base(token: string): string {
-    return token.endsWith('w') ? token.slice(0, -1) : token;
   },
   _depth(token: string): number {
     const split = token.endsWith('w') ? token.length - 1 : token.length;
@@ -474,19 +431,17 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
   _hasFlag(token: string, flag: string) {
     return flag === 'weak' && token.endsWith('w');
   },
-  decode(token: string): { path: number[]; mask: number } {
+  decode(token: string): PathDecoded {
     if (typeof token !== 'string')
       throw new TypeError(`"token" expected string, got type=${typeof token}`);
     const hit = this.cache.decode.get(token);
     if (hit) return hit;
-    const { split, mask } = this._scanSuffix(token);
-    const base = token.slice(0, split);
+    const mask = token.endsWith('w') ? 1 : 0;
+    const base = mask ? token.slice(0, -1) : token;
     const path: number[] = [];
     if (base) {
-      const parts = base.split('.');
-      for (let i = 0; i < parts.length; i++) {
-        const s = parts[i],
-          n = Number(s);
+      for (const s of base.split('.')) {
+        const n = Number(s);
         if (!Number.isSafeInteger(n) || n < 0 || String(n) !== s)
           throw new Error(`Path.decode: bad segment '${s}'`);
         path.push(n);
@@ -499,102 +454,76 @@ export const Path: PathAPI = /* @__PURE__ */ deepFreeze({
   getFlags(flags: string[]): number {
     return flags.includes('weak') ? 1 : 0;
   },
-  addFlags(token: string, toAdd: number = 0): string {
-    return toAdd & 1 ? (token.endsWith('w') ? token : `${token}w`) : token;
+  addFlags(token: string, toAdd = 0): string {
+    return toAdd & 1 && !token.endsWith('w') ? `${token}w` : token;
   },
-  stripFlags(token: string, remove?: Iterable<string>): string {
-    if (!remove) {
-      let res = this.cache.noFlags.get(token);
-      if (res) return res;
-      res = this._base(token);
-      this.cache.noFlags.set(token, res);
-      return res;
-    }
-    for (const f of remove) if (f === 'weak') return this._base(token);
-    return token;
+  stripFlags(token: string): string {
+    return token.endsWith('w') ? token.slice(0, -1) : token;
   },
-  parent(token: string): { parent: string; current: number; mask: number } {
+  parent(token: string): PathParent {
     const hit = this.cache.parent.get(token);
     if (hit) return hit;
-    const { split, mask } = this._scanSuffix(token);
-    if (split === 0) throw new Error('Path.parent: root has no parent'); // only '' case
+    const mask = token.endsWith('w') ? 1 : 0;
+    const split = token.length - mask;
+    if (split === 0) throw new Error('Path.parent: root has no parent');
     const dot = token.lastIndexOf('.', split - 1);
-    let parent: string, current: number;
-    if (dot < 0) {
-      parent = '';
-      current = Number(token.slice(0, split));
-    } else {
-      parent = token.slice(0, dot); // exact base substring (no flags)
-      current = Number(token.slice(dot + 1, split));
-    }
+    const parent = dot < 0 ? '' : token.slice(0, dot);
+    const current = Number(token.slice(dot + 1, split));
     const res = { parent, current, mask };
     this.cache.parent.set(token, res);
     return res;
   },
-  // numeric lexicographic order
   cmp(a: string, b: string): number {
     const pa = this.decode(a).path;
     const pb = this.decode(b).path;
     const n = Math.min(pa.length, pb.length);
     for (let i = 0; i < n; i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
-    // prefix comes first
-    if (pa.length !== pb.length) return pa.length < pb.length ? -1 : 1;
-    return 0;
+    return pa.length === pb.length ? 0 : pa.length < pb.length ? -1 : 1;
   },
   merge(...args: string[]): Set<string> {
     const buckets: Record<string, number> = Object.create(null);
     for (const tok of args) {
-      const { split, mask } = this._scanSuffix(tok);
-      const base = tok.slice(0, split);
+      const mask = tok.endsWith('w') ? 1 : 0;
+      const base = mask ? tok.slice(0, -1) : tok;
       buckets[base] = (buckets[base] ?? 1) & mask;
     }
     const out = new Set<string>();
-    for (const base in buckets) out.add(this._setFlagsOnBase(base, buckets[base]));
+    for (const base in buckets) out.add(buckets[base] ? `${base}w` : base);
     return out;
   },
-  // Returns true if 'child' is inside of 'parent' at any level
-  // Self is not parent of itself.
   isParent(parent: string, child: string): boolean {
-    const p = this._base(parent);
-    const c = this._base(child);
+    const p = this.stripFlags(parent);
+    const c = this.stripFlags(child);
     if (p === '') return c !== '';
     return c.length > p.length && c.startsWith(p) && c[p.length] === '.';
   },
   mapParent(oldParent: string, newParent: string, child: string): string {
-    const oldBase = this._base(oldParent);
-    const newBase = this._base(newParent);
-    const { split, mask } = this._scanSuffix(child);
-    const childBase = child.slice(0, split);
+    const oldBase = this.stripFlags(oldParent);
+    const newBase = this.stripFlags(newParent);
+    const mask = child.endsWith('w') ? 1 : 0;
+    const childBase = mask ? child.slice(0, -1) : child;
     if (oldBase && childBase !== oldBase && !childBase.startsWith(oldBase + '.'))
       throw new Error(`wrong child=${child} (old=${oldParent} new=${newParent})`);
-    let suffix = childBase;
-    if (oldBase) suffix = childBase === oldBase ? '' : childBase.slice(oldBase.length + 1);
-    // Mapping into root must not retain the separator that followed the old parent.
+    const suffix = !oldBase
+      ? childBase
+      : childBase === oldBase
+        ? ''
+        : childBase.slice(oldBase.length + 1);
     const base = newBase && suffix ? `${newBase}.${suffix}` : newBase || suffix;
-    return this._setFlagsOnBase(base, mask);
+    return mask ? `${base}w` : base;
   },
   normDepth(cur: string, n: string): string {
     const c = Path.decode(cur);
     const o = Path.decode(n);
-    const clen = c.path.length,
-      olen = o.path.length;
     let i = 0;
-    while (i < clen && i < olen && c.path[i] === o.path[i]) i++;
-    if (i === olen) return n; // n is ancestor or same
-    if (i === clen && clen < olen)
-      // cur is ancestor of n
-      return Path._encode(o.path.slice(0, clen), o.mask);
-    // diverged somewhere before the end of either path:
-    // normalize n to its node just under the divergence (e.g., 55.32 from 55.32.163)
+    while (i < c.path.length && i < o.path.length && c.path[i] === o.path[i]) i++;
+    if (i === o.path.length) return n;
+    if (i === c.path.length && c.path.length < o.path.length)
+      return Path._encode(o.path.slice(0, c.path.length), o.mask);
     return Path._encode(o.path.slice(0, i + 1), o.mask);
   },
   addFlagsFrom(idx: string, from: string) {
     return from.endsWith('w') && !idx.endsWith('w') ? `${idx}w` : idx;
-  },
-  cleanCache() {
-    this.cache.decode.clear();
-    this.cache.noFlags.clear();
-    this.cache.parent.clear();
   },
 });
 
@@ -687,16 +616,10 @@ export class TreeDAG<T> {
   root: TreeNode<T>;
   stack: string[]; // we are cursor at same time to simplify '.add'
   private stackNodes: TreeNode<T>[];
-  stableId = 0;
-  version = 0;
   usedBy: Map<string, Set<string>>;
   usedWeak: Map<string, Set<string>>;
   addCache: Map<string, Map<string, string>>;
-  cache: {
-    edges: Map<string, Set<string>>;
-    edgesRec: Map<string, Set<string>>;
-    flags: Map<string, Set<string>>;
-  };
+  cache: { edges: Map<string, Set<string>> };
   debug: boolean;
   private dirtyScopes: Set<string>;
   private dirtyAddScopes: Set<string>;
@@ -711,11 +634,7 @@ export class TreeDAG<T> {
     this.debug = false;
     this.dirtyScopes = new Set();
     this.dirtyAddScopes = new Set();
-    this.cache = {
-      edges: new Map(),
-      edgesRec: new Map(),
-      flags: new Map(),
-    };
+    this.cache = { edges: new Map() };
   }
   private removeCachedAdd(idx: string) {
     for (const scope of this.addCache.values()) {
@@ -839,13 +758,10 @@ export class TreeDAG<T> {
   }
   // Cache hooks
   private invalidateEdgeCaches(idx: string) {
-    // per-node cache
     this.cache.edges.delete(idx);
-    //this.cache.edgesRec.delete(idx);
   }
   private onAdd(idx: string, node?: TreeNode<T>, edges?: (string | undefined)[], markDirty = true) {
     if (!node && !edges) throw new Error('onRemove: need node or edges');
-    this.version++;
     const raw = edges ? edges : this.opts.getEdges(node!, idx);
     //console.log('onAdd', idx, node);
     for (const e of raw) {
@@ -876,7 +792,6 @@ export class TreeDAG<T> {
   }
   private onRemove(idx: string, node?: TreeNode<T>, edges?: (string | undefined)[]) {
     if (!node && !edges) throw new Error('onRemove: need node or edges');
-    this.version++;
     const raw = edges ? edges : this.opts.getEdges(node!, idx);
     for (const e of raw) {
       if (typeof e !== 'string') continue;
@@ -992,80 +907,47 @@ export class TreeDAG<T> {
     });
     return res;
   }
-  getEdges(idx: string, recursive = true, includeWeak = true): Set<string> {
-    if (!recursive) {
-      const cache = this.cache.edges;
-      let merged = cache.get(idx);
-      if (!merged) {
-        const node = this.get(idx);
-        const raw = this.opts.getEdges(node, idx);
-        // collapse weak/strong on the same base id (prefer strong)
-        const byBase: Map<string, number> = new Map(); // 0: none, 1: weak only, 2: strong
-        for (let i = 0; i < raw.length; i++) {
-          const e = raw[i];
-          if (typeof e !== 'string') continue;
-          const base = Path.stripFlags(e);
-          const isWeak = Path._hasFlag(e, 'weak') ? 1 : 2;
-          const prev = byBase.get(base) || 0;
-          if (isWeak > prev) byBase.set(base, isWeak); // keep strongest
-        }
-        // reconstruct tokens deterministically
-        const toks: string[] = [];
-        for (const [base, strength] of byBase)
-          toks.push(strength === 1 ? Path.addFlags(base, 1) : base);
-        toks.sort((a, b) => Path.cmp(a, b));
-        merged = new Set<string>(toks);
-        cache.set(idx, merged);
+  getEdges(idx: string, includeWeak = true): Set<string> {
+    const cache = this.cache.edges;
+    let merged = cache.get(idx);
+    if (!merged) {
+      const node = this.get(idx);
+      const raw = this.opts.getEdges(node, idx);
+      const byBase = new Map<string, number>(); // 1: weak only, 2: strong
+      for (let i = 0; i < raw.length; i++) {
+        const e = raw[i];
+        if (typeof e !== 'string') continue;
+        const base = Path.stripFlags(e);
+        const strength = Path._hasFlag(e, 'weak') ? 1 : 2;
+        if (strength > (byBase.get(base) || 0)) byBase.set(base, strength);
       }
-      if (!includeWeak) {
-        const strongOnly = new Set<string>();
-        for (const tok of merged) if (!Path._hasFlag(tok, 'weak')) strongOnly.add(tok);
-        return strongOnly;
-      }
-      return merged;
-    } else {
-      // const cache = this.cache.edgesRec;
-      let merged = undefined; //cache.get(idx);
-      if (merged === undefined) {
-        const res: Set<string> = new Set();
-        this.iter(
-          (node: TreeNode<T>, idx2) => {
-            const raw = this.opts.getEdges(node, idx2);
-            for (let k = 0; k < raw.length; k++) {
-              const t = raw[k];
-              if (typeof t === 'string') res.add(t);
-            }
-          },
-          idx,
-          /*recursive=*/ true
-        );
-        const mergedTmp = Path.merge(...res);
-        merged = new Set(Array.from(mergedTmp).sort((a, b) => Path.cmp(a, b)));
-        // cache.set(idx, merged); // keep caching single-level; recursive stays computed on demand
-      }
-      if (!includeWeak) {
-        const strongOnly = new Set<string>();
-        for (const tok of merged) if (!Path._hasFlag(tok, 'weak')) strongOnly.add(tok);
-        return strongOnly;
-      }
-      return merged;
+      const toks: string[] = [];
+      for (const [base, strength] of byBase)
+        toks.push(strength === 1 ? Path.addFlags(base, 1) : base);
+      toks.sort((a, b) => Path.cmp(a, b));
+      merged = new Set<string>(toks);
+      cache.set(idx, merged);
     }
+    if (!includeWeak) {
+      const strongOnly = new Set<string>();
+      for (const tok of merged) if (!Path._hasFlag(tok, 'weak')) strongOnly.add(tok);
+      return strongOnly;
+    }
+    return merged;
   }
   getFlags(idx: string, recursive = true): Set<string> {
-    const res: Set<string> = new Set();
+    const res = new Set<string>();
     this.iter(
       (node: TreeNode<T>) => {
-        const raw = this.opts.getFlags(node);
-        for (const t of raw) if (typeof t === 'string') res.add(t);
+        for (const t of this.opts.getFlags(node)) if (typeof t === 'string') res.add(t);
       },
       idx,
       recursive
     );
-    this.cache.flags.set(idx, res);
     return res;
   }
   getChildrens(idx: string, recursive = true): Set<string> {
-    const res: Set<string> = new Set();
+    const res = new Set<string>();
     this.iter(
       (_, nodeIdx) => {
         if (nodeIdx !== idx) res.add(nodeIdx);
@@ -1075,51 +957,16 @@ export class TreeDAG<T> {
     );
     return res;
   }
-  checkUsed() {
-    // we always check whole graph, same way as 'remoUnused' and 'toposort' work on whole thing.
-    const usedBy: Map<string, Set<string>> = new Map();
-    const usedWeak: Map<string, Set<string>> = new Map();
-    this.iter((node, idx) => {
-      const edges = this.opts.getEdges(node, idx);
-      for (const e of edges) {
-        if (e === undefined) continue;
-        const used = Path._hasFlag(e, 'weak') ? usedWeak : usedBy;
-        const edge = Path.stripFlags(e);
-        let cur = used.get(edge);
-        if (cur === undefined) {
-          cur = new Set();
-          used.set(edge, cur);
-        }
-        cur.add(idx);
-      }
-    });
-    for (const [k, s] of this.usedBy) if (s.size === 0) this.usedBy.delete(k);
-    for (const [k, s] of this.usedWeak) if (s.size === 0) this.usedWeak.delete(k);
-  }
   check() {
-    //return
-    // we always check whole graph, same way as 'remoUnused' and 'toposort' work on whole thing.
     const map = new Map();
     this.iter((node, idx) => {
-      if (map.get(node)) {
-        // weird thing will happen if we re-use object
+      if (map.get(node))
         throw new Error(`TreeDAG.check: re-used node object at ${idx} and ${map.get(node)}`);
-      }
       map.set(node, idx);
-      if (this.isSubgraph(node)) {
-        for (let i = 0; i < node.nodes.length; i++) {
-          if (node.nodes[i] === undefined) continue;
-        }
-      }
       const { path: nodePath } = idx ? Path.decode(idx) : { path: [] };
-      // look at edges non-recursively, since we already do check everything recursively
-      for (const e of this.getEdges(idx, false, true)) {
-        // same node edges also disallowed. ensures acyclicity
-        if (Path.cmp(idx, e) < 1) {
-          //          console.log('S', this.format());
-          throw new Error(`TreeDAG.check: wrong edge=${e} at ${idx}`);
-        }
-        this.get(e); // will throw on non-existent path
+      for (const e of this.getEdges(idx, true)) {
+        if (Path.cmp(idx, e) < 1) throw new Error(`TreeDAG.check: wrong edge=${e} at ${idx}`);
+        this.get(e);
         const { path: edgePath } = Path.decode(e);
         if (edgePath.length > nodePath.length)
           throw new Error(`TreeDAG.check edge(${e}) to child from ${idx}`);
@@ -1129,10 +976,9 @@ export class TreeDAG<T> {
         }
       }
     });
-    if (this.debug) this.checkUsed();
   }
-  getUsedBy(idx?: string, recursive = false): Map<string, Set<string>> {
-    if (idx === undefined && !recursive) {
+  getUsedBy(idx?: string): Map<string, Set<string>> {
+    if (idx === undefined) {
       for (let i = this.stack.length - 1; i >= 0; i--) {
         const cur = this.stack[i];
         if (!cur) continue;
@@ -1144,25 +990,20 @@ export class TreeDAG<T> {
       }
       if (idx === undefined) return this.usedBy;
     }
-    // Fallback (non-empty only)
     const res = new Map<string, Set<string>>();
     this.iter((_node, id) => {
       if (id === '') return;
-      for (const e of this.getEdges(id, recursive, false)) {
+      for (const e of this.getEdges(id, false)) {
         let s = res.get(e);
-        if (s === undefined) {
-          s = new Set<string>();
-          res.set(e, s);
-        }
+        if (s === undefined) res.set(e, (s = new Set<string>()));
         s.add(id);
       }
     }, idx);
     return res;
   }
   removeUnused(): boolean {
-    const removed: Set<string> = new Set();
-    const toFix: Set<string> = new Set();
-    // TODO: queue: currently does multiple ops instead one!
+    const removed = new Set<string>();
+    const toFix = new Set<string>();
     return retryIfChanged(() => {
       const nodes: string[] = [];
       this.iter((_node, id) => {
@@ -1171,32 +1012,21 @@ export class TreeDAG<T> {
       let changed = false;
       for (const idx of nodes) {
         const owners = this.usedBy.get(idx);
-        if (!idx) continue; // cannot remove root!
-        if (removed.has(idx)) continue; // already removed
-        if (owners && owners.size) {
-          //console.log(`cannot remove ${idx} because owners=${Array.from(owners)}`);
-          continue;
-        }
+        if (!idx || removed.has(idx) || (owners && owners.size)) continue;
         const { parent: parentIdx } = Path.parent(idx);
         if (removed.has(parentIdx)) continue;
         const flags = this.getFlags(idx);
         const parent = !parentIdx ? this.root : this.get(parentIdx);
         const node = this.get(idx);
-        if (this.opts.isUsed && this.opts.isUsed(parent, node, idx, flags)) {
-          //console.log(`cannot remove ${idx} because isUsed`);
-          continue;
-        }
-        const a = this.usedBy.get(idx);
-        if (a) for (const k of a) toFix.add(k);
-        const b = this.usedWeak.get(idx);
-        if (b) for (const k of b) toFix.add(k);
+        if (this.opts.isUsed && this.opts.isUsed(parent, node, idx, flags)) continue;
+        const weak = this.usedWeak.get(idx);
+        if (weak) for (const k of weak) toFix.add(k);
         this.remove(idx);
         removed.add(idx);
         changed = true;
-        //console.log('REMOVED', idx, owners);
       }
       if (!changed && removed.size && toFix.size) {
-        for (let idx of toFix) {
+        for (const idx of toFix) {
           if (removed.has(idx)) continue;
           this.opts.mapEdges(this, this.get(idx), EMPTY_MAP, true);
           this.invalidateEdgeCaches(idx);
@@ -1206,10 +1036,9 @@ export class TreeDAG<T> {
     });
   }
   applyMappingSingle(elm: string, mapping: TreeMapping, partial = false): string {
-    const m = mapping.get(Path.stripFlags(elm as any));
-    if (Array.isArray(m)) throw new Error('Cannot apply multiple mappings to same element');
+    const m = mapping.get(Path.stripFlags(elm));
     if (m === undefined) {
-      if (partial) return elm; // not changed
+      if (partial) return elm;
       throw new Error(`applyMapping: single element doesn't exists elm=${elm} m=${m}`);
     }
     return Path.addFlagsFrom(m, elm);
@@ -1221,28 +1050,18 @@ export class TreeDAG<T> {
       const i = elm[ix];
       const d = Path.decode(i);
       const base = Path.stripFlags(i);
-      const mask = d.mask;
-      const isWeak = Path._hasFlag(i, 'weak');
-
-      let m = mapping.get(base);
+      const isWeak = d.mask === 1;
+      const m = mapping.get(base);
       if (m === undefined) {
         if (partial) {
-          if (isWeak) {
-            const n = this.getPath(d.path, false, true);
-            if (n === undefined) continue;
-          }
+          if (isWeak && this.getPath(d.path, false, true) === undefined) continue;
           res.push(i);
           continue;
         }
         if (isWeak) continue;
         throw new Error(`applyMapping (array): element doesn't exists in mapping: ${i}`);
       }
-      if (!Array.isArray(m)) {
-        res.push(Path.addFlags(m as string, mask));
-        continue;
-      }
-      const mm = m as string[];
-      for (let t = 0; t < mm.length; t++) res.push(Path.addFlags(mm[t], mask));
+      res.push(Path.addFlags(m, d.mask));
     }
     return res;
   }
@@ -1300,7 +1119,7 @@ export class TreeDAG<T> {
         ops.push({ oldUser, curIdx: idx, prev: prevEdges, next: nextEdges });
       }
       if (this.debug) {
-        const edgesNow = this.getEdges(idx, /*recursive=*/ false, /*includeWeak=*/ true);
+        const edgesNow = this.getEdges(idx, true);
         if (edgesNow.has(idx)) throw new Error('mapEdges: node maps to itself');
       }
     }
@@ -1380,7 +1199,6 @@ export class TreeDAG<T> {
   }
 
   toposort(idx?: string, verify = true) {
-    if (this.debug) this.checkUsed();
     this.iter((node, idx) => {
       if (!this.isSubgraph(node)) return;
       const { path: parentPath } = idx ? Path.decode(idx) : { path: [] };
@@ -1429,8 +1247,6 @@ export class TreeDAG<T> {
       this.mapEdges(mapping, true, verify); // we need to apply mappings here, since next iteration may try to access re-mapped nodes
       //console.log('X', mapping);
     }, idx);
-    //    console.log('USED BY (AFTER)', this.usedBy);
-    if (this.debug) this.checkUsed();
     // We do this at the end only, since otherwise there would be not-changed parts
     if (verify) this.check();
   }
@@ -1514,10 +1330,7 @@ export class TreeDAG<T> {
             if (this.debug) {
               console.log('rewrite/AFTER REWRITE', k, this.format());
             }
-            if (check) {
-              this.checkUsed();
-              check();
-            }
+            if (check) check();
           }
 
           return changed;

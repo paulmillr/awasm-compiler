@@ -1,6 +1,6 @@
 import * as P from 'micro-packed';
 import { type ModuleGraph, FnOp } from './codegen.ts';
-import type { ArraySpec, ScalarSpec, StructSpec } from './module.ts';
+import { type ArraySpec, type ScalarSpec, type StructSpec, array } from './module.ts';
 import {
   type TypeName,
   BigIntType,
@@ -249,6 +249,51 @@ export function allocateMemSpec(
   return { pos, opts: item as any, pre: item };
 }
 
+/**
+ * Lays out a module's named memory segments sequentially starting at byte offset 0.
+ *
+ * @param entries - Segment name/spec pairs to allocate.
+ * @param batchSize - Lane multiplier for segments marked with `opts.batch`.
+ * @param copyInit - Whether to copy each segment's static initializer bytes.
+ * @returns Allocated segment map, static data segments, and total byte size.
+ * @throws On wrong argument types. {@link TypeError}
+ * @throws If an initializer exceeds its segment size. {@link RangeError}
+ * @throws If a memory segment name is duplicated. {@link Error}
+ * @example
+ * ```js
+ * import { array } from '@awasm/compiler/module.js';
+ * import { layoutMemory } from '@awasm/compiler/memory.js';
+ *
+ * layoutMemory([['buf', array('u32', {}, 4)]], 1);
+ * ```
+ */
+export function layoutMemory(
+  entries: [string, any][],
+  batchSize: number,
+  copyInit = true
+): { memory: Record<string, any>; data: { offset: number; bytes: Uint8Array }[]; memPos: number } {
+  const memory: Record<string, any> = {};
+  const data: { offset: number; bytes: Uint8Array }[] = [];
+  let memPos = 0;
+  for (const [name, def] of entries) {
+    if (!def.kind) continue;
+    if (memory[name]) throw new Error('memory already defined');
+    const spec = def.opts.batch ? (array as any)(def, {}, batchSize) : def;
+    const { pos, opts, pre } = allocateMemSpec(memPos, spec);
+    memory[name] = { ...opts, pre };
+    if (def.init !== undefined) {
+      if (def.init.length > opts.size)
+        throw new RangeError(
+          `memory "${name}" init length ${def.init.length} exceeds segment size ${opts.size}`
+        );
+      if (def.init.length > 0)
+        data.push({ offset: opts.pos, bytes: copyInit ? new Uint8Array(def.init) : def.init });
+    }
+    memPos = pos;
+  }
+  return { memory, data, memPos };
+}
+
 function isSymbolicArr(spec: ArraySpec) {
   if (spec.kind !== 'array') throw new Error('isSymbolicArr: not array');
   return !spec.sizes.every((i) => typeof i === 'number');
@@ -349,30 +394,6 @@ export function getRegionInfo(
   } else throw new Error(`getRegionInfo: wrong region ${spec.kind} key=${key}`);
 }
 
-/**
- * Resolves several child keys through an allocated region tree.
- *
- * @param cur - Starting allocated region.
- * @param keys - Child keys to resolve in order.
- * @returns Final child region metadata.
- * @throws If any path segment does not match the current region shape. {@link Error}
- * @example
- * ```js
- * import { array } from '@awasm/compiler/module.js';
- * import { allocateMemSpec, getRegionInfoPath } from '@awasm/compiler/memory.js';
- *
- * const { pre } = allocateMemSpec(0, array('u32', {}, 4));
- * getRegionInfoPath(pre, 0);
- * ```
- */
-export function getRegionInfoPath(
-  cur: RegionExpr,
-  ...keys: (string | number | FnOp)[]
-): RegionExpr {
-  for (const k of keys) cur = getRegionInfo(cur, k) as any;
-  return cur;
-}
-
 const prod = (xs: readonly number[]) => {
   //if (!xs.length) throw new Error('empty length');
   let p = 1;
@@ -395,8 +416,6 @@ type PosExprAPI = {
   toExpr(p: number | PosExpr): PosExpr;
   term(sym: number | FnOp, coeff: number | MulExpr): number | PosExpr;
   add(a: number | PosExpr, b: number | PosExpr): number | PosExpr;
-  madd(a: number | PosExpr, b: number | PosExpr, k: number): number | PosExpr;
-  eval(e: PosExpr, values: number[]): number;
   evalSymSize(f: ModuleGraph, pos: MulExpr | number): FnOp;
   evalSym(f: ModuleGraph, pos: PosExpr | number): { pos: number | FnOp; align: number };
   mul(...xs: MulExpr[]): MulExpr;
@@ -434,37 +453,6 @@ export const PosExpr: PosExprAPI = /* @__PURE__ */ deepFreeze({
       coeffs: ea.coeffs.concat(eb.coeffs),
     };
     return PosExpr.canon(e);
-  },
-  madd(a: number | PosExpr, b: number | PosExpr, k: number): number | PosExpr {
-    if (k === 0) return a;
-    if (k === 1) return PosExpr.add(a, b);
-    if (typeof a === 'number' && typeof b === 'number') return a + k * b;
-    const eb = PosExpr.toExpr(b);
-    const scaled: PosExpr = {
-      base: eb.base * k,
-      baseMul: eb.baseMul.map((m) => PosExpr.mul(k, m)),
-      syms: eb.syms.slice(),
-      coeffs: eb.coeffs.map((m) => PosExpr.mul(k, m)),
-    };
-    return PosExpr.add(a, scaled);
-  },
-  eval(e: PosExpr, values: number[]) {
-    const evalMul = (m: MulExpr) => {
-      if (typeof m === 'number') return m;
-      if (!Array.isArray(m)) throw new Error('cannot evaluate symbolic product');
-      let res = 1;
-      for (const x of m) {
-        // Numeric eval only has positional values; symbolic products need evalSym().
-        if (typeof x !== 'number') throw new Error('cannot evaluate symbolic product');
-        res *= x;
-      }
-      return res;
-    };
-    let sum = e.base;
-    for (const m of e.baseMul) sum += evalMul(m);
-    const n = Math.min(e.syms.length, e.coeffs.length, values.length);
-    for (let i = 0; i < n; i++) sum += evalMul(e.coeffs[i]) * values[i];
-    return sum;
   },
   evalSymSize(f: ModuleGraph, pos: MulExpr | number) {
     const { u32 } = f.types;

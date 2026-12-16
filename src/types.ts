@@ -1,13 +1,11 @@
 import * as P from 'micro-packed';
-import { as, FnOp, toWasm, type CompilerOpts, type ModuleGraph } from './codegen.ts';
-import * as js from './js.ts';
+import { as, FnOp, type CompilerOpts, type ModuleGraph } from './codegen.ts';
 import type { GetOps, Val } from './module.ts'; // Circular type-definitions, yay!
-import { Module, struct, type RetType } from './module.ts';
+import { Module, type RetType } from './module.ts';
 import * as utils from './utils.ts';
 
+const _0n = /* @__PURE__ */ BigInt(0);
 const _1n = /* @__PURE__ */ BigInt(1);
-const _63n = /* @__PURE__ */ BigInt(63);
-const _64n = /* @__PURE__ */ BigInt(64);
 const I64_MASK_N: bigint = /* @__PURE__ */ BigInt(-1);
 const U64_MASK_N: bigint = /* @__PURE__ */ BigInt('0xffffffffffffffff');
 const I_MASK = -1;
@@ -17,84 +15,28 @@ const U8_MASK = 0xff;
 
 // NOTE: separate from type metadata for tree-shaking in runtime.
 /** Binary coders for every scalar and SIMD compiler type. */
-export const TypeCoders: Record<TypeName, P.CoderType<any>> = /* @__PURE__ */ utils.deepFreeze({
-  i8: P.I8,
-  u8: P.U8,
-  i16: P.I16LE,
-  u16: P.U16LE,
-  i32: P.I32LE,
-  u32: P.U32LE,
-  f32: utils.F32LE,
-  i64: P.I64LE,
-  u64: P.U64LE,
-  f64: utils.F64LE,
-  i128: P.I128LE,
-  u128: P.U128LE,
-  i256: P.I256LE,
-  u256: P.U256LE,
-  // SIMD 128-bit
-  i128x2: /* @__PURE__ */ P.array(2, P.I128LE),
-  u128x2: /* @__PURE__ */ P.array(2, P.U128LE),
-  i128x4: /* @__PURE__ */ P.array(4, P.I128LE),
-  u128x4: /* @__PURE__ */ P.array(4, P.U128LE),
-  i128x8: /* @__PURE__ */ P.array(8, P.I128LE),
-  u128x8: /* @__PURE__ */ P.array(8, P.U128LE),
-  i128x16: /* @__PURE__ */ P.array(16, P.I128LE),
-  u128x16: /* @__PURE__ */ P.array(16, P.U128LE),
-  // SIMD 256-bit
-  i256x2: /* @__PURE__ */ P.array(2, P.I256LE),
-  u256x2: /* @__PURE__ */ P.array(2, P.U256LE),
-  i256x4: /* @__PURE__ */ P.array(4, P.I256LE),
-  u256x4: /* @__PURE__ */ P.array(4, P.U256LE),
-  i256x8: /* @__PURE__ */ P.array(8, P.I256LE),
-  u256x8: /* @__PURE__ */ P.array(8, P.U256LE),
-  i256x16: /* @__PURE__ */ P.array(16, P.I256LE),
-  u256x16: /* @__PURE__ */ P.array(16, P.U256LE),
-  // SIMD 8-bit
-  i8x2: /* @__PURE__ */ P.array(2, P.I8),
-  u8x2: /* @__PURE__ */ P.array(2, P.U8),
-  i8x4: /* @__PURE__ */ P.array(4, P.I8),
-  u8x4: /* @__PURE__ */ P.array(4, P.U8),
-  i8x8: /* @__PURE__ */ P.array(8, P.I8),
-  u8x8: /* @__PURE__ */ P.array(8, P.U8),
-  i8x16: /* @__PURE__ */ P.array(16, P.I8),
-  u8x16: /* @__PURE__ */ P.array(16, P.U8),
-  // SIMD 16-bit
-  i16x2: /* @__PURE__ */ P.array(2, P.I16LE),
-  u16x2: /* @__PURE__ */ P.array(2, P.U16LE),
-  i16x4: /* @__PURE__ */ P.array(4, P.I16LE),
-  u16x4: /* @__PURE__ */ P.array(4, P.U16LE),
-  i16x8: /* @__PURE__ */ P.array(8, P.I16LE),
-  u16x8: /* @__PURE__ */ P.array(8, P.U16LE),
-  i16x16: /* @__PURE__ */ P.array(16, P.I16LE),
-  u16x16: /* @__PURE__ */ P.array(16, P.U16LE),
-  // SIMD 32-bit
-  i32x2: /* @__PURE__ */ P.array(2, P.I32LE),
-  u32x2: /* @__PURE__ */ P.array(2, P.U32LE),
-  f32x2: /* @__PURE__ */ P.array(2, utils.F32LE),
-  i32x4: /* @__PURE__ */ P.array(4, P.I32LE),
-  u32x4: /* @__PURE__ */ P.array(4, P.U32LE),
-  f32x4: /* @__PURE__ */ P.array(4, utils.F32LE),
-  i32x8: /* @__PURE__ */ P.array(8, P.I32LE),
-  u32x8: /* @__PURE__ */ P.array(8, P.U32LE),
-  f32x8: /* @__PURE__ */ P.array(8, utils.F32LE),
-  i32x16: /* @__PURE__ */ P.array(16, P.I32LE),
-  u32x16: /* @__PURE__ */ P.array(16, P.U32LE),
-  f32x16: /* @__PURE__ */ P.array(16, utils.F32LE),
-  // SIMD 64-bit
-  i64x2: /* @__PURE__ */ P.array(2, P.I64LE),
-  u64x2: /* @__PURE__ */ P.array(2, P.U64LE),
-  f64x2: /* @__PURE__ */ P.array(2, utils.F64LE),
-  i64x4: /* @__PURE__ */ P.array(4, P.I64LE),
-  u64x4: /* @__PURE__ */ P.array(4, P.U64LE),
-  f64x4: /* @__PURE__ */ P.array(4, utils.F64LE),
-  i64x8: /* @__PURE__ */ P.array(8, P.I64LE),
-  u64x8: /* @__PURE__ */ P.array(8, P.U64LE),
-  f64x8: /* @__PURE__ */ P.array(8, utils.F64LE),
-  i64x16: /* @__PURE__ */ P.array(16, P.I64LE),
-  u64x16: /* @__PURE__ */ P.array(16, P.U64LE),
-  f64x16: /* @__PURE__ */ P.array(16, utils.F64LE),
-});
+export const TypeCoders: Record<TypeName, P.CoderType<any>> = /* @__PURE__ */ (() => {
+  const scalars: Record<string, P.CoderType<any>> = {
+    i8: P.I8,
+    u8: P.U8,
+    i16: P.I16LE,
+    u16: P.U16LE,
+    i32: P.I32LE,
+    u32: P.U32LE,
+    f32: utils.F32LE,
+    i64: P.I64LE,
+    u64: P.U64LE,
+    f64: utils.F64LE,
+    i128: P.I128LE,
+    u128: P.U128LE,
+    i256: P.I256LE,
+    u256: P.U256LE,
+  };
+  const coders: Record<string, P.CoderType<any>> = { ...scalars };
+  for (const [k, c] of Object.entries(scalars))
+    for (const n of [2, 4, 8, 16]) coders[`${k}x${n}`] = P.array(n, c);
+  return utils.deepFreeze(coders) as Record<TypeName, P.CoderType<any>>;
+})();
 
 // prettier-ignore
 const TYPES = {
@@ -185,7 +127,7 @@ type LooseSet<T extends string> = Set<T> & { has(v: string): v is T };
 type ArrVal<T extends readonly unknown[]> = T[number];
 const opsCompareFloatItems = ['isNaN'] as const;
 const opsCompareBaseItems = ['eq', 'ne', 'lt', 'gt', 'le', 'ge', 'eqz'] as const;
-const opsBasicItems: readonly [
+const opsBasicItems = [
   'swapEndianness',
   'add',
   'mul',
@@ -194,21 +136,16 @@ const opsBasicItems: readonly [
   'rem',
   'min',
   'max',
-  ...typeof opsCompareBaseItems,
-] = /* @__PURE__ */ (() =>
-  [
-    'swapEndianness',
-    'add',
-    'mul',
-    'sub',
-    'div',
-    'rem',
-    'min',
-    'max',
-    ...opsCompareBaseItems,
-  ] as const)();
+  'eq',
+  'ne',
+  'lt',
+  'gt',
+  'le',
+  'ge',
+  'eqz',
+] as const;
 const opsShiftsItems = ['shr', 'shl', 'rotr', 'rotl'] as const;
-const opsIntItems: readonly [
+const opsIntItems = [
   'and',
   'or',
   'xor',
@@ -217,22 +154,14 @@ const opsIntItems: readonly [
   'clz',
   'ctz',
   'popcnt',
-  ...typeof opsShiftsItems,
-] = /* @__PURE__ */ (() =>
-  ['and', 'or', 'xor', 'andnot', 'not', 'clz', 'ctz', 'popcnt', ...opsShiftsItems] as const)();
+  'shr',
+  'shl',
+  'rotr',
+  'rotl',
+] as const;
 const opsSignedItems = ['abs', 'neg'] as const;
-const opsCompareItems: readonly [...typeof opsCompareBaseItems, ...typeof opsCompareFloatItems] =
-  /* @__PURE__ */ (() => [...opsCompareBaseItems, ...opsCompareFloatItems] as const)();
-const opsFloatItems: readonly [
-  'sqrt',
-  'ceil',
-  'floor',
-  'trunc',
-  'nearest',
-  'copysign',
-  ...typeof opsCompareFloatItems,
-] = /* @__PURE__ */ (() =>
-  ['sqrt', 'ceil', 'floor', 'trunc', 'nearest', 'copysign', ...opsCompareFloatItems] as const)();
+const opsCompareItems = ['eq', 'ne', 'lt', 'gt', 'le', 'ge', 'eqz', 'isNaN'] as const;
+const opsFloatItems = ['sqrt', 'ceil', 'floor', 'trunc', 'nearest', 'copysign', 'isNaN'] as const;
 const opsAtomicsItems = ['add', 'sub', 'and', 'or', 'xor'] as const;
 const opsVariadicItems = ['add', 'mul', 'and', 'xor', 'or', 'min', 'max'] as const;
 const ops1ArgItems = [
@@ -586,35 +515,16 @@ function checkType(fn: ModuleGraph, type: TypeName, op: FnOp) {
 }
 
 type SIMDZip = { encode(values: FnOp[]): FnOp[]; decode(values: FnOp[]): FnOp[] };
-type SIMDMaskPair = { even: number[]; odd: number[] };
 type SIMDMasks = {
-  '64x2': SIMDMaskPair & { identity: number[]; reverse: number[]; reverseBytes: number[] };
-  '32x4': SIMDMaskPair & {
-    interleave: { low: number[]; high: number[] };
-    reverse: number[];
-    transpose: SIMDMaskPair;
-    reverseBytes: number[];
-  };
-  '16x8': SIMDMaskPair & {
-    interleave: { low: number[]; high: number[] };
-    transpose: SIMDMaskPair;
-    reverse: number[];
-    reverseBytes: number[];
-  };
-  '8x16': SIMDMaskPair & {
-    interleave: { low: number[]; high: number[] };
-    transpose: SIMDMaskPair;
-  };
+  '64x2': { reverseBytes: number[] };
+  '32x4': { reverseBytes: number[] };
+  '16x8': { reverse: number[] };
 };
 type SIMDUtilsAPI = {
   checkLane(lanes: number, lane: number): number;
   checkShufflePattern(bytes: number, pattern: number[]): number[];
   shuffleLanes(laneSize: number, pattern: number[], bytes?: number): number[];
   MASKS: SIMDMasks;
-  zip32(f: GetOpsFnOp<SIMDType>): SIMDZip;
-  zip64Single(f: GetOpsFnOp<SIMDType>, v: FnOp[]): FnOp[];
-  zip64(f: GetOpsFnOp<SIMDType>): SIMDZip;
-  zipPow2(f: GetOpsFnOp<SIMDType>, masks: SIMDMaskPair): SIMDZip;
   getZip(f: GetOpsFnOp<SIMDType>): SIMDZip;
   interleaveStream(f: GetOpsFnOp<SIMDType>): SIMDZip;
 };
@@ -643,112 +553,33 @@ export const SIMDUtils: SIMDUtilsAPI = /* @__PURE__ */ utils.deepFreeze({
     });
   },
   MASKS: {
-    '64x2': {
-      identity: [0, 1],
-      even: [0, 2],
-      odd: [1, 3],
-      reverse: [1, 0],
-      reverseBytes: [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8],
-    },
-    '32x4': {
-      even: [0, 2, 4, 6],
-      odd: [1, 3, 5, 7],
-      interleave: { low: [0, 4, 1, 5], high: [2, 6, 3, 7] },
-      reverse: [3, 2, 1, 0],
-      transpose: { even: [0, 4, 2, 6], odd: [1, 5, 3, 7] },
-      reverseBytes: [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12],
-    },
-    '16x8': {
-      even: [0, 2, 4, 6, 8, 10, 12, 14],
-      odd: [1, 3, 5, 7, 9, 11, 13, 15],
-      interleave: { low: [0, 8, 1, 9, 2, 10, 3, 11], high: [4, 12, 5, 13, 6, 14, 7, 15] },
-      transpose: { even: [0, 8, 2, 10, 4, 12, 6, 14], odd: [1, 9, 3, 11, 5, 13, 7, 15] },
-      reverse: [7, 6, 5, 4, 3, 2, 1, 0],
-      reverseBytes: [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14],
-    },
-    '8x16': {
-      even: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
-      odd: [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31],
-      interleave: {
-        low: [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23],
-        high: [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31],
-      },
-      transpose: {
-        even: [0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30],
-        odd: [1, 17, 3, 19, 5, 21, 7, 23, 9, 25, 11, 27, 13, 29, 15, 31],
-      },
-    },
+    '64x2': { reverseBytes: [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8] },
+    '32x4': { reverseBytes: [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12] },
+    '16x8': { reverse: [7, 6, 5, 4, 3, 2, 1, 0] },
   },
-  zip32: (f: GetOpsFnOp<SIMDType>) => ({
-    encode: (v: FnOp[]) => {
-      const { low, high } = SIMDUtils.MASKS['32x4'].interleave;
-      // A0=[a0..a3], A1=[b0..b3], A2=[c0..c3], A3=[d0..d3]
-      const acLo = f.shuffleLanes(v[0], v[2], low); //  [a0,c0,a1,c1]
-      const acHi = f.shuffleLanes(v[0], v[2], high); // [a2,c2,a3,c3]
-      const bdLo = f.shuffleLanes(v[1], v[3], low); //  [b0,d0,b1,d1]
-      const bdHi = f.shuffleLanes(v[1], v[3], high); // [b2,d2,b3,d3]
-      return [
-        f.shuffleLanes(acLo, bdLo, low), //  [a0,b0,c0,d0]
-        f.shuffleLanes(acLo, bdLo, high), // [a1,b1,c1,d1]
-        f.shuffleLanes(acHi, bdHi, low), //  [a2,b2,c2,d2]
-        f.shuffleLanes(acHi, bdHi, high), // [a3,b3,c3,d3]
-      ];
-    },
-    decode: (v: FnOp[]) => {
-      const { even, odd } = SIMDUtils.MASKS['32x4'];
-      // recover ac/bd low/high groups from output pairs
-      const acLo = f.shuffleLanes(v[0], v[1], even); // [a0,c0,a1,c1]
-      const bdLo = f.shuffleLanes(v[0], v[1], odd); //  [b0,d0,b1,d1]
-      const acHi = f.shuffleLanes(v[2], v[3], even); // [a2,c2,a3,c3]
-      const bdHi = f.shuffleLanes(v[2], v[3], odd); //  [b2,d2,b3,d3]
-      // rebuild A,B,C,D
-      return [
-        f.shuffleLanes(acLo, acHi, even), // A: [a0,a1,a2,a3]
-        f.shuffleLanes(bdLo, bdHi, even), // B: [b0,b1,b2,b3]
-        f.shuffleLanes(acLo, acHi, odd), //  C: [c0,c1,c2,c3]
-        f.shuffleLanes(bdLo, bdHi, odd), //  D: [d0,d1,d2,d3]
-      ];
-    },
-  }),
-  zip64Single: (f: GetOpsFnOp<SIMDType>, v: FnOp[]) => {
-    const { even, odd } = SIMDUtils.MASKS['64x2'];
-    // A[0]=[a0,a1], A[1]=[b0,b1]  ->  [a0,b0], [a1,b1]
-    return [f.shuffleLanes(v[0], v[1], even), f.shuffleLanes(v[0], v[1], odd)];
-  },
-  zip64: (f: GetOpsFnOp<SIMDType>) => ({
-    encode: (values: FnOp[]) => SIMDUtils.zip64Single(f, values),
-    decode: (values: FnOp[]) => SIMDUtils.zip64Single(f, values),
-  }),
-  zipPow2: (f: GetOpsFnOp<SIMDType>, masks: { even: number[]; odd: number[] }) => {
-    const { even, odd } = masks;
+  getZip: (f: GetOpsFnOp<SIMDType>) => {
+    const n = lanesOf(f.name);
+    if (![2, 4, 8, 16].includes(n))
+      throw new Error('wrong number of lanes (only 2, 4, 8, 16 supported)');
+    const lo = Array.from({ length: n }, (_, i) => (i >> 1) + (i & 1 ? n : 0));
+    const hi = lo.map((x) => x + (n >> 1));
     const transpose = (values: FnOp[]) => {
       let cur = values.slice();
-      for (let step = 1; step < cur.length; step *= 2) {
+      for (let step = cur.length >> 1; step >= 1; step >>= 1) {
         const next = cur.slice();
         for (let i = 0; i < cur.length; i += step * 2) {
           for (let j = 0; j < step; j++) {
             const a = i + j;
             const b = a + step;
-            next[a] = f.shuffleLanes(cur[a], cur[b], even);
-            next[b] = f.shuffleLanes(cur[a], cur[b], odd);
+            next[a] = f.shuffleLanes(cur[a], cur[b], lo);
+            next[b] = f.shuffleLanes(cur[a], cur[b], hi);
           }
         }
         cur = next;
       }
       return cur;
     };
-    return {
-      encode: transpose,
-      decode: transpose,
-    };
-  },
-  getZip: (f: GetOpsFnOp<SIMDType>) => {
-    const lanes = lanesOf(f.name);
-    if (lanes === 4) return SIMDUtils.zip32(f);
-    else if (lanes === 2) return SIMDUtils.zip64(f);
-    else if (lanes === 8) return SIMDUtils.zipPow2(f, SIMDUtils.MASKS['16x8']);
-    else if (lanes === 16) return SIMDUtils.zipPow2(f, SIMDUtils.MASKS['8x16']);
-    throw new Error('wrong number of lanes (only 2, 4, 8, 16 supported)');
+    return { encode: transpose, decode: transpose };
   },
   interleaveStream: (f: GetOpsFnOp<SIMDType>) => ({
     // Encodes sequantial chunks of data into SIMD friendly format: [chunk0, chunk1] -> [chunk0[0], chunk1[1], ...]
@@ -1284,13 +1115,6 @@ function convert(
     const sType = toType.split('x')[0] as TypeName;
     const x = convert(f, fromType, sType, value);
     return convert(f, sType, toType, Array.isArray(value) ? x : x[0]);
-  } else if ((fromType === 'i32' && toType === 'u64') || (fromType === 'u32' && toType === 'i64')) {
-    // TODO: just normalize signedness?
-    const sType = (
-      toType.startsWith('u') ? fromType.replace('i', 'u') : fromType.replace('u', 'i')
-    ) as TypeName;
-    const x = convert(f, fromType, sType, value as FnOp)[0];
-    return convert(f, sType, toType, x);
   } else if (
     SIMDType.has(fromType) &&
     SIMDType.has(toType) &&
@@ -1301,30 +1125,20 @@ function convert(
     const fromLane = ScalarOf(fromType) as TypeName;
     const toLane = ScalarOf(toType) as TypeName;
     const toOps = T as GetOpsFnOp<any>;
-    const build = (vals: FnOp[]) => {
-      let acc = toOps.const(0);
-      for (let i = 0; i < lanes; i++) acc = toOps.replaceLane(acc, i, vals[i]);
-      return acc;
-    };
-    if (Array.isArray(value)) {
-      if (value.length !== lanes) throw new Error('lanes!==value.length');
-      const convs = value.map((v) => convert(f, fromLane, toLane, v));
-      const parts = convs[0]?.length || 0;
-      if (!parts) throw new Error('empty conversion');
-      for (const c of convs) if (c.length !== parts) throw new Error('conversion arity mismatch');
-      const outs = [];
-      for (let p = 0; p < parts; p++) outs.push(build(convs.map((c) => c[p])));
-      return outs;
-    }
-    const convs = utils.seq(lanes).map((i) => {
-      const lane = (F as any).extractLane(value, i);
-      return convert(f, fromLane, toLane, lane);
-    });
+    const srcLanes = Array.isArray(value)
+      ? value
+      : utils.seq(lanes).map((i) => (F as any).extractLane(value, i));
+    if (srcLanes.length !== lanes) throw new Error('lanes!==value.length');
+    const convs = srcLanes.map((v) => convert(f, fromLane, toLane, v));
     const parts = convs[0]?.length || 0;
     if (!parts) throw new Error('empty conversion');
     for (const c of convs) if (c.length !== parts) throw new Error('conversion arity mismatch');
     const outs = [];
-    for (let p = 0; p < parts; p++) outs.push(build(convs.map((c) => c[p])));
+    for (let p = 0; p < parts; p++) {
+      let acc = toOps.const(0);
+      for (let i = 0; i < lanes; i++) acc = toOps.replaceLane(acc, i, convs[i][p]);
+      outs.push(acc);
+    }
     return outs;
   } else if (
     SIMDType.has(fromType) &&
@@ -1491,8 +1305,6 @@ export function genTypes(fn: ModuleGraph): AllTypes {
   return res as AllTypes;
 }
 
-/** Result type returned by `genTypes`. */
-export type TypesRes = ReturnType<typeof genTypes>;
 /** Value types supported by the raw Wasm backend. */
 export type WasmType =
   | 'i32'
@@ -1655,11 +1467,10 @@ export function genRuntimeTypeMod(opts: { conversions?: boolean; casts?: boolean
 export const TYPE_MOD_OPTS: CompilerOpts = /* @__PURE__ */ utils.deepFreeze({
   lowerPatternJS: true,
   lowerU64Arg: true,
-  lowerSmallInt: true,
   jsOutObject: true,
 });
 
-// this allows us to do constant folding and stuff
+// Pure-JS constant folder matching Wasm scalar & SIMD semantics (no Wasm compilation needed).
 let runtimeTypesCache: any;
 /**
  * Generates executable runtime type helpers for optimizer constant folding.
@@ -1672,174 +1483,228 @@ let runtimeTypesCache: any;
  */
 export function genRuntimeTypes(): any {
   if (runtimeTypesCache) return runtimeTypesCache;
-  const m = genRuntimeTypeMod({ conversions: false, casts: false });
-  // Low level stuff
-  for (const typeName of ['i32', 'u32'] as const) {
-    m.fn(`${typeName}_wrap_i64`, ['i64'], typeName, (f, A) => {
-      return [(f as any).rawFn.op(typeName, 'wrap_i64', [A])];
-    });
-    m.fn(`${typeName}_reinterpret_f32`, ['f32'], typeName, (f, A) => {
-      return [(f as any).rawFn.op(typeName, 'reinterpret_f32', [A])];
-    });
-  }
-  for (const typeName of ['i64', 'u64'] as const) {
-    m.fn(`${typeName}_extend_i32_u`, ['i32'], typeName, (f, A) => {
-      return [(f as any).rawFn.op(typeName, 'extend_i32_u', [A])];
-    });
-    m.fn(`${typeName}_extend_i32_s`, ['i32'], typeName, (f, A) => {
-      return [(f as any).rawFn.op(typeName, 'extend_i32_s', [A])];
-    });
-    m.fn(`${typeName}_reinterpret_f64`, ['f64'], typeName, (f, A) => {
-      return [(f as any).rawFn.op(typeName, 'reinterpret_f64', [A])];
-    });
-  }
-  m.fn(`f32_reinterpret_i32`, ['i32'], 'f32', (f, A) => {
-    return [(f as any).rawFn.op('f32', 'reinterpret_i32', [A])];
-  });
-  m.fn(`f64_reinterpret_i64`, ['i64'], 'f64', (f, A) => {
-    return [(f as any).rawFn.op('f64', 'reinterpret_i64', [A])];
-  });
-  for (const typeName of ScalarType) {
-    if (BigIntType.has(typeName)) continue;
-    m.fn(`${typeName}_select`, ['i32', typeName, typeName], typeName, (f, cond, A, B) => {
-      return [f.types[typeName].select(cond as any, A as any, B as any)];
-    });
-  }
-  // Disabled optimization to avoid recursion (used for constant folding).
-  const mWasm = js.exec(toWasm(m, { optimize: false }));
+  const f64Buf = new Float64Array(1);
+  const u32Buf = new Uint32Array(f64Buf.buffer);
+  const evalInt = (bits: number, signed: boolean, op: string, a: bigint, b: bigint = _0n): any => {
+    const bitsN = BigInt(bits);
+    const mask = (_1n << bitsN) - _1n;
+    const shiftMask = bitsN - _1n;
+    const uA = BigInt.asUintN(bits, a);
+    const uB = BigInt.asUintN(bits, b);
+    const sA = BigInt.asIntN(bits, a);
+    const sB = BigInt.asIntN(bits, b);
+    const A = signed ? sA : uA;
+    const B = signed ? sB : uB;
+    const sh = uB & shiftMask;
+    if (op === 'add') return A + B;
+    if (op === 'sub') return A - B;
+    if (op === 'mul') return A * B;
+    if (op === 'div' || op === 'rem') {
+      if (B === _0n) throw new Error('integer divide by zero');
+      if (signed && op === 'div' && sA === -(_1n << (bitsN - _1n)) && sB === -_1n)
+        throw new Error('integer overflow');
+      return op === 'div' ? A / B : A % B;
+    }
+    if (op === 'and') return uA & uB;
+    if (op === 'or') return uA | uB;
+    if (op === 'xor') return uA ^ uB;
+    if (op === 'andnot') return uA & (~uB & mask);
+    if (op === 'not') return ~uA & mask;
+    if (op === 'neg') return -sA;
+    if (op === 'abs') return sA < _0n ? -sA : sA;
+    if (op === 'min') return A < B ? A : B;
+    if (op === 'max') return A > B ? A : B;
+    if (op === 'shl') return (uA << sh) & mask;
+    if (op === 'shr') return signed ? sA >> sh : uA >> sh;
+    if (op === 'rotl') return sh === _0n ? uA : ((uA << sh) | (uA >> (bitsN - sh))) & mask;
+    if (op === 'rotr') return sh === _0n ? uA : ((uA >> sh) | (uA << (bitsN - sh))) & mask;
+    if (op === 'eq') return A === B;
+    if (op === 'ne') return A !== B;
+    if (op === 'lt') return A < B;
+    if (op === 'gt') return A > B;
+    if (op === 'le') return A <= B;
+    if (op === 'ge') return A >= B;
+    if (op === 'eqz') return uA === _0n;
+    if (op === 'clz') {
+      let n = 0;
+      for (let i = bitsN - _1n; i >= _0n; i -= _1n, n++) if ((uA >> i) & _1n) break;
+      return BigInt(n);
+    }
+    if (op === 'ctz') {
+      let n = 0;
+      for (let i = _0n; i < bitsN; i += _1n, n++) if ((uA >> i) & _1n) break;
+      return BigInt(n);
+    }
+    if (op === 'popcnt') {
+      let n = 0;
+      for (let x = uA; x > _0n; x &= x - _1n) n++;
+      return BigInt(n);
+    }
+    throw new Error(`runtimeTypes: unknown int op ${op}`);
+  };
+  const evalFloat = (is32: boolean, op: string, a: number, b = 0): any => {
+    const f = is32 ? Math.fround : (x: number) => x;
+    if (op === 'add') return f(a + b);
+    if (op === 'sub') return f(a - b);
+    if (op === 'mul') return f(a * b);
+    if (op === 'div') return f(a / b);
+    if (op === 'rem')
+      return Math.abs(b) === Infinity
+        ? Math.abs(a) === Infinity
+          ? Number.NaN
+          : a
+        : f(a - Math.trunc(a / b) * b);
+    if (op === 'neg') return f(-a);
+    if (op === 'abs') return Math.abs(a);
+    if (op === 'ceil') return f(Math.ceil(a));
+    if (op === 'floor') return f(Math.floor(a));
+    if (op === 'trunc') return f(Math.trunc(a));
+    if (op === 'sqrt') return f(Math.sqrt(a));
+    if (op === 'nearest') {
+      if (!Number.isFinite(a) || a === 0) return a;
+      const r = Math.round(a);
+      if (Math.abs(a - Math.trunc(a)) === 0.5) return f(r % 2 === 0 ? r : r - 1);
+      return f(r === 0 && a < 0 ? -0 : r);
+    }
+    if (op === 'copysign') {
+      f64Buf[0] = b;
+      const neg = u32Buf[1] >>> 31 !== 0;
+      return f(neg ? -Math.abs(a) : Math.abs(a));
+    }
+    if (op === 'min')
+      return Number.isNaN(a) || Number.isNaN(b)
+        ? Number.NaN
+        : a === 0 && b === 0
+          ? Object.is(a, -0) || Object.is(b, -0)
+            ? -0
+            : 0
+          : f(Math.min(a, b));
+    if (op === 'max')
+      return Number.isNaN(a) || Number.isNaN(b)
+        ? Number.NaN
+        : a === 0 && b === 0
+          ? Object.is(a, 0) || Object.is(b, 0)
+            ? 0
+            : -0
+          : f(Math.max(a, b));
+    if (op === 'eq') return a === b;
+    if (op === 'ne') return a !== b;
+    if (op === 'lt') return a < b;
+    if (op === 'gt') return a > b;
+    if (op === 'le') return a <= b;
+    if (op === 'ge') return a >= b;
+    if (op === 'eqz') return a === 0;
+    if (op === 'isNaN') return Number.isNaN(a);
+    throw new Error(`runtimeTypes: unknown float op ${op}`);
+  };
   const res: any = {};
+  const scalarBinOps = [
+    'add',
+    'mul',
+    'and',
+    'xor',
+    'or',
+    'div',
+    'sub',
+    'rotl',
+    'rotr',
+    'shl',
+    'shr',
+    'eq',
+    'ne',
+    'lt',
+    'gt',
+    'le',
+    'ge',
+  ] as const;
+  const scalarUnOps = ['not', 'eqz', 'ctz', 'clz', 'popcnt'] as const;
   for (const typeName of ['i32', 'u32', 'i64', 'u64'] as const) {
+    const bits = typeName.endsWith('64') ? 64 : 32;
+    const signed = typeName.startsWith('i');
+    const wrap = (v: any) =>
+      typeof v === 'boolean'
+        ? v
+          ? 1
+          : 0
+        : bits === 64
+          ? BigInt.asIntN(64, v)
+          : Number(BigInt.asIntN(32, v));
     const tRes: any = {};
-    // prettier-ignore
-    for (const opName of [
-      'add',
-      'mul',
-      'and',
-      'xor',
-      'or',
-      'div',
-      'sub',
-      'rotl',
-      'rotr',
-      'shl',
-      'shr',
-      'eq',
-      'ne',
-      'lt',
-      'gt',
-      'le',
-      'ge',
-    ] as const) {
-      if (['shl', 'shr', 'rotl', 'rotr'].includes(opName) && (typeName === 'i64' || typeName === 'u64')) {
-        // Match wasm BigInt64 readback in tests: return signed BigInt for both i64/u64.
-        tRes[opName] = (a: any, b: any) => {
-          const aa = BigInt(a);
-          const bb = BigInt(b) & _63n;
-          const mask = (_1n << _64n) - _1n;
-          const u = BigInt.asUintN(64, aa);
-          if (opName === 'shl') {
-            const res = BigInt.asUintN(64, u << bb);
-            return BigInt.asIntN(64, res);
-          }
-          if (opName === 'shr') {
-            if (typeName === 'u64') return BigInt.asIntN(64, BigInt.asUintN(64, u >> bb));
-            return BigInt.asIntN(64, BigInt.asIntN(64, aa) >> bb);
-          }
-          const rot = opName === 'rotl' ? bb : (_64n - bb) & _63n;
-          const res = BigInt.asUintN(64, ((u << rot) | (u >> ((_64n - rot) & _63n))) & mask);
-          return BigInt.asIntN(64, res);
-        };
-        continue;
-      }
-      tRes[opName] = (...args: any) => args.reduce(mWasm[`${typeName}_${opName}`]);
-    }
-    for (const opName of ['not', 'eqz', 'ctz', 'clz', 'popcnt'] as const) {
-      tRes[opName] = (...args: any) => mWasm[`${typeName}_${opName}`](args[0]);
-    }
-    if (['i32', 'u32'].includes(typeName)) {
-      tRes['wrap_i64'] = (...args: any) => mWasm[`${typeName}_wrap_i64`](args[0]);
-    }
-    if (['i64', 'u64'].includes(typeName)) {
-      tRes['extend_i32_u'] = (...args: any) => mWasm[`${typeName}_extend_i32_u`](args[0]);
-      tRes['extend_i32_s'] = (...args: any) => mWasm[`${typeName}_extend_i32_s`](args[0]);
+    for (const op of scalarBinOps)
+      tRes[op] = (...args: any[]) =>
+        args.reduce((a, b) => wrap(evalInt(bits, signed, op, BigInt(a), BigInt(b))));
+    for (const op of scalarUnOps) tRes[op] = (a: any) => wrap(evalInt(bits, signed, op, BigInt(a)));
+    if (bits === 32) tRes.wrap_i64 = (a: any) => Number(BigInt.asIntN(32, BigInt(a)));
+    else {
+      tRes.extend_i32_u = (a: any) => BigInt.asIntN(64, BigInt(Number(a) >>> 0));
+      tRes.extend_i32_s = (a: any) => BigInt.asIntN(64, BigInt(Number(a) | 0));
     }
     res[typeName] = tRes;
   }
-  const simdCache = new Map<SIMDType, any>();
   const buildSimd = (typeName: SIMDType) => {
-    const mSimd = new Module('runtimeTypesSimd');
     const laneType = ScalarOf(typeName);
-    mSimd.mem(
-      `state_${typeName}`,
-      struct({
-        A: typeName,
-        B: typeName,
-        C: typeName,
-        D: typeName,
-      })
-    );
-    for (const opName of opsForType(typeName)) {
-      if (opsShifts.has(opName)) {
-        mSimd.fn(`${typeName}_${opName}`, ['i32'], 'void', (f, shift) => {
-          const T = f.getType(typeName);
-          const { A, D } = (f.memory as any)[`state_${typeName}`];
-          D.set(T[opName](A.get(), shift));
-        });
-      } else {
-        mSimd.fn(`${typeName}_${opName}`, [], 'void', (f) => {
-          const T = f.getType(typeName);
-          const { A, B, D } = (f.memory as any)[`state_${typeName}`];
-          if (ops1Arg.has(opName)) {
-            D.set(T[opName](A.get()));
-          } else {
-            D.set(T[opName](A.get(), B.get()));
-          }
-        });
+    const { width, signed, float } = TYPES[laneType];
+    const laneBytes = width >> 3;
+    const inC = TypeCoders[typeName];
+    const maskC = TypeCoders[maskType(typeName)];
+    const allOnes = width === 64 ? U64_MASK_N : 2 ** width - 1;
+    const zeroLane = width === 64 ? _0n : 0;
+    const normLane = (v: any, isCmp: boolean) => {
+      if (isCmp) return v ? allOnes : zeroLane;
+      if (float) return v;
+      const n = signed ? BigInt.asIntN(width, v) : BigInt.asUintN(width, v);
+      return width === 64 ? n : Number(n);
+    };
+    const run = (op: string, a: Uint8Array, b?: Uint8Array, shift?: number): Uint8Array => {
+      if (op === 'swapEndianness') {
+        const out = new Uint8Array(a.length);
+        for (let i = 0; i < a.length; i += laneBytes)
+          for (let j = 0; j < laneBytes; j++) out[i + j] = a[i + laneBytes - 1 - j];
+        return out;
       }
-    }
-    mSimd.fn(`${typeName}_swizzle`, [], 'void', (f) => {
-      const T = f.getType(typeName);
-      const { A, B, D } = (f.memory as any)[`state_${typeName}`];
-      D.set(T.swizzle(A.get(), B.get()));
-    });
-    mSimd.fn(`${typeName}_splat`, [laneType], 'void', (f, A) => {
-      const T = f.getType(typeName);
-      const { D } = (f.memory as any)[`state_${typeName}`];
-      D.set(T.splat(A));
-    });
-    // Disabled optimization to avoid recursion (used for constant folding).
-    const mSimdWasm = js.exec(toWasm(mSimd, { optimize: false }));
-    const tRes: any = {};
-    // we cannot use vectorized stuff in args, so we have to write them to buffer
-    function call(opName: string, a?: Uint8Array, b?: Uint8Array, c?: Uint8Array, shift?: number) {
-      const A = mSimdWasm.segments[`state_${typeName}.A`];
-      const B = mSimdWasm.segments[`state_${typeName}.B`];
-      const C = mSimdWasm.segments[`state_${typeName}.C`];
-      const D = mSimdWasm.segments[`state_${typeName}.D`];
-      if (a) A.set(a);
-      if (b) B.set(b);
-      if (c) C.set(c);
-      // Shift count is scalar, unlike vector operands stored in helper memory.
-      if (shift === undefined) mSimdWasm[`${typeName}_${opName}`]();
-      else mSimdWasm[`${typeName}_${opName}`](shift);
-      return D.slice();
-    }
+      const isCmp = opsCompare.has(op);
+      const la = inC.decode(a);
+      const lb = b ? inC.decode(b) : undefined;
+      const out = la.map((va: any, i: number) => {
+        const v = float
+          ? evalFloat(width === 32, op, va, lb ? lb[i] : 0)
+          : evalInt(
+              width,
+              signed,
+              op,
+              BigInt(va),
+              BigInt(shift !== undefined ? shift : lb ? lb[i] : 0)
+            );
+        return normLane(v, isCmp);
+      });
+      return (isCmp ? maskC : inC).encode(out);
+    };
+    const tRes: any = {
+      swizzle: (a: Uint8Array, b: Uint8Array) => {
+        const out = new Uint8Array(a.length);
+        for (let i = 0; i < out.length; i++) {
+          const m = b[i % 16];
+          if (m < 16) {
+            const src = (i & ~15) + m;
+            if (src < a.length) out[i] = a[src];
+          }
+        }
+        return out;
+      },
+    };
     for (const op of opsForType(typeName)) {
-      if (opsShifts.has(op))
-        tRes[op] = (value: Uint8Array, shift: number) =>
-          call(op, value, undefined, undefined, shift);
+      if (opsShifts.has(op)) tRes[op] = (v: Uint8Array, s: number) => run(op, v, undefined, s);
       else if (opsVariadic.has(op) || ops2Arg.has(op))
-        tRes[op] = (...args: any) => args.reduce((acc: any, i: any) => call(op, acc, i));
-      else if (ops1Arg.has(op)) tRes[op] = (...args: any) => call(op, args[0]);
+        tRes[op] = (...args: Uint8Array[]) => args.reduce((acc, cur) => run(op, acc, cur));
+      else if (ops1Arg.has(op)) tRes[op] = (v: Uint8Array) => run(op, v);
     }
-    tRes.swizzle = (...args: any) => call('swizzle', args[0], args[1]);
     return tRes;
   };
+  const simdCache = new Map<SIMDType, any>();
   const out = new Proxy(res, {
     get(target, prop) {
-      if (typeof prop !== 'string') return (target as any)[prop];
-      if (prop in target) return (target as any)[prop];
-      if (!SIMDType.has(prop as TypeName)) return (target as any)[prop];
+      if (typeof prop !== 'string' || prop in target || !SIMDType.has(prop as TypeName))
+        return (target as any)[prop];
       const typeName = prop as SIMDType;
       if (BigIntType.has(typeName)) return;
       let cached = simdCache.get(typeName);

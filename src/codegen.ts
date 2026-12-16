@@ -1,7 +1,7 @@
 import * as P from 'micro-packed';
 import * as js from './js.ts';
-import { allocateMemSpec, memOps, memoryProxy } from './memory.ts';
-import { Module, array, type Flags, type Scope } from './module.ts';
+import { allocateMemSpec, layoutMemory, memOps, memoryProxy } from './memory.ts';
+import { Module, type Flags, type Scope } from './module.ts';
 import * as rewrites from './rewrites.ts';
 import type { TypeName } from './types.ts';
 import * as types from './types.ts';
@@ -10,6 +10,7 @@ import * as wasm from './wasm.ts';
 import * as workers from './workers.ts';
 
 const _0n = /* @__PURE__ */ BigInt(0);
+const _1n = /* @__PURE__ */ BigInt(1);
 
 // Main idea: instead of creating AST from parsing strings (what is real compilers do),
 // we just create tree using some DSL-like structure
@@ -195,17 +196,12 @@ export type CompilerOpts = Flags & {
   checkBounds?: boolean;
   lowerU64?: boolean;
   lowerSIMD?: boolean;
-  lowerSmallInt?: boolean;
   optimize?: boolean;
-  optExtMul?: boolean;
-  patternMemoryEndianess?: boolean;
   lowerU64Arg?: boolean;
-  lowerPattern?: boolean;
   lowerPatternJS?: boolean;
   lowerWasm?: boolean;
   deterministicNaN?: boolean; // Canonicalize NaNs produced by floating-point instructions.
 
-  freeze?: boolean; // Object.freeze on module stuff
   reuseModule?: boolean; // Cache module at instantiation for re-use
   importMemory?: boolean;
   noMaximumLimit?: boolean;
@@ -233,17 +229,12 @@ export type LoweredModule = {
 };
 
 const DefaultOpts: CompilerOpts = {
-  freeze: true,
   optimize: true,
-  lowerSmallInt: true,
-  lowerPattern: true,
-  optExtMul: true,
   deterministicNaN: true,
 };
 const DefaultOptsJS: CompilerOpts = {
   lowerU64: true,
   lowerSIMD: true,
-  patternMemoryEndianess: true,
 };
 
 const DefaultOptsWASM: CompilerOpts = {
@@ -380,7 +371,6 @@ function genScope(
           const argType = types.nodeRetType(mg, i);
           return mg.op(argType, 'arg', [], { pos: j, scope: blockIdx });
         });
-        blockNode.opts.argIds = args.map((i) => i.idx);
         const out = cb(...(FnOpShape.encode(shape, args || []) as any)) || [];
         if (!FnOpShape.validate(shape, out)) throw new Error('wrong output shape');
         blockNode.outputs = FnOpShape.decode(out).flat.map((i) => i.idx);
@@ -431,7 +421,6 @@ function genScope(
           throw new Error('cannot find block label');
         }
       }
-      if (typeof depth === 'string') throw new Error('labels not implemented');
       // If we break outer block, we need return exact shape of outer block state
       const parent = stackBlocks[depth];
       if (!parent || parent.node.kind === 'function' || parent.node.kind === 'module')
@@ -524,28 +513,16 @@ function genScope(
       if (typeof N === 'number') N = u32.const(N);
       if (mg.opts.checkBounds) {
         const root = mg.getCurFn().node;
-        const memNames = new Set([
-          ...Object.keys(as(mg.ops.root, 'module').memory),
-          ...Object.keys(root.memOps),
-        ]);
-        const strong: string[] = [];
-        const weak: string[] = [];
-        for (const k of memNames) {
+        for (const k of Object.keys(as(mg.ops.root, 'module').memory))
           if (!root.memOps[k]) root.memOps[k] = { reads: [] };
-          const ms = root.memOps[k];
-          if (ms.write !== undefined) strong.push(ms.write);
-          for (const r of ms.reads) weak.push(mg.ops.weak(r));
-        }
+        const { strong, weak } = allMemLinks();
         const guard = mg.op('i32', 'checkBounds', [u32.eqz(N)], {
           name: 'doN1',
           strong,
           weak,
           isMut: true,
         });
-        for (const k of memNames) {
-          root.memOps[k].write = guard.idx;
-          root.memOps[k].reads = [];
-        }
+        injectAllMem(guard);
       }
       const [_, ...res] = this.doWhile<[FnOp, ...State]>(
         [u32.const(0), ...state], // i = 0
@@ -709,7 +686,6 @@ export class ModuleGraph {
           if (is(node, 'op', 'block', 'loop')) res.push(...node.args);
           if (node.opts) {
             if (node.opts.strong !== undefined) res.push(...node.opts.strong);
-            if (node.opts.cond !== undefined) res.push(node.opts.cond);
             if (node.opts.src !== undefined) res.push(node.opts.src);
             if (node.opts.weak !== undefined) res.push(...node.opts.weak);
           }
@@ -729,8 +705,6 @@ export class ModuleGraph {
           if (is(node, 'op', 'block', 'loop'))
             node.args = g.applyMapping(node.args, mapping, partial);
           if (node.opts) {
-            if (node.opts.cond)
-              node.opts.cond = g.applyMappingSingle(node.opts.cond, mapping, partial);
             if (node.opts.weak) node.opts.weak = g.applyMapping(node.opts.weak, mapping, partial);
             if (node.opts.strong)
               node.opts.strong = g.applyMapping(node.opts.strong, mapping, partial);
@@ -893,8 +867,8 @@ export class ModuleGraph {
     // NOTE: we are adding optimize after each step since it may catch stuff that would be harder to catch after lowering
     if (opts.optimize) curRewrites.optimize = getRewrite(rewrites.optimize);
     if (opts.lowerSIMD) curRewrites.lowerSIMD = getRewrite(rewrites.lowerSIMD);
-    if (opts.lowerSmallInt) curRewrites.lowerSmallInt = getRewrite(rewrites.lowerSmallInt);
-    if (opts.lowerPattern) curRewrites.lowerPattern = getRewrite(rewrites.lowerPattern);
+    curRewrites.lowerSmallInt = getRewrite(rewrites.lowerSmallInt);
+    if (!opts.lowerPatternJS) curRewrites.lowerPattern = getRewrite(rewrites.lowerPattern);
     if (opts.optimize) curRewrites.optimizeSIMD = getRewrite(rewrites.optimize);
 
     if (opts.lowerU64) {
@@ -904,14 +878,10 @@ export class ModuleGraph {
     }
     if (opts.optimize) curRewrites.optimizeU64 = getRewrite(rewrites.optimize);
 
-    curRewrites.lowerSmallIntWasm = getRewrite(rewrites.lowerSmallInt);
-    if (opts.optimize) curRewrites.optimizeWASM = getRewrite(rewrites.optimize);
-    //if (opts.lowerU64Arg)
     if (opts.lowerPatternJS) curRewrites.lowerPatternJS = getRewrite(rewrites.lowerPatternJS);
-    const DEBUG = false;
     const run = (cbs: Record<string, utils.Rewrite<Node>>) => {
       if (!Object.keys(cbs).length) return;
-      this.ops.rewrite(cbs, undefined, DEBUG, DEBUG ? () => checkFn(this) : undefined);
+      this.ops.rewrite(cbs);
     };
     run(curRewrites);
     if (opts.lowerWasm) {
@@ -951,7 +921,6 @@ export class ModuleGraph {
  */
 function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   const { node: fnNode, idx: fnNodeIdx } = fn.getCurFn();
-  const inputIds: Record<string, number> = {};
   let lastIdx = 0;
   const locals: { type: string; count: number }[] = [];
   const getNextId = (type: TypeName, isInput = false) => {
@@ -964,11 +933,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     }
     return lastIdx++;
   };
-  for (const i of fnNode.inputs) {
-    getNextId(i, true);
-    if (inputIds[i] === undefined) inputIds[i] = 0;
-    inputIds[i]++;
-  }
+  for (const i of fnNode.inputs) getNextId(i, true);
   const getNodeType = (node: Node): types.WasmType => {
     node = as(node, 'op');
     let type: types.WasmType = node.type as types.WasmType;
@@ -1055,20 +1020,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     }
     return isOp(node, 'arg') && node.opts.scope === targetIdx && node.opts.pos === pos;
   };
-  const blockArgIds = (targetIdx: NodeIdx, target: Node) => {
-    const targetNode = as(target, 'block', 'loop');
-    const targetPath = utils.Path.decode(targetIdx).path;
-    return targetNode.args.map((_, pos) => {
-      // Graph cleanup can remove and renumber scoped arg nodes, so cached paths are not stable.
-      for (let i = 0; i < targetNode.nodes!.length; i++) {
-        const child = targetNode.nodes![i];
-        const idx = utils.Path._encode([...targetPath, i]);
-        if (child && isBlockArg(idx, targetIdx, pos)) return idx;
-      }
-      const cached = targetNode.opts.argIds?.[pos];
-      return isBlockArg(cached, targetIdx, pos) ? utils.Path.stripFlags(cached) : undefined;
-    });
-  };
   const branchChanges = (targetIdx: NodeIdx, target: Node) => {
     const res = as(target, 'block', 'loop').args.map(() => false);
     fn.ops.iter((child, childIdx) => {
@@ -1082,29 +1033,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       }
     }, targetIdx);
     return res;
-  };
-  const dependsOn = (idx: NodeIdx, targets: Set<NodeIdx>, seen = new Set<NodeIdx>()): boolean => {
-    const base = utils.Path.stripFlags(idx);
-    if (targets.has(base)) return true;
-    if (seen.has(base)) return false;
-    seen.add(base);
-    if (!fn.ops.exists(base)) return false;
-    const node = fn.ops.get(base);
-    if (!node || node.kind !== 'op') return false;
-    return node.args.some((arg) => dependsOn(arg, targets, seen));
-  };
-  const parallelHazard = (
-    args: NodeIdx[],
-    targetArgIds: (NodeIdx | undefined)[],
-    changed: boolean[]
-  ) => {
-    const overwritten = new Set<NodeIdx>();
-    for (let i = args.length - 1; i >= 0; i--) {
-      if (changed[i] && overwritten.size && dependsOn(args[i], overwritten)) return true;
-      const target = targetArgIds[i];
-      if (changed[i] && target) overwritten.add(target);
-    }
-    return false;
   };
   const isSameLocal = (instrs: Instr | Instr[], localId: number) => {
     const list = Array.isArray(instrs) ? instrs : [instrs];
@@ -1170,10 +1098,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       if (scope === undefined) varIdx[idx] = n.opts.pos; // function param
       return [];
     }
-    if (isOp(n, 'nodeOutput')) {
-    }
-    if (isOp(n, 'const', 'nodeOutput')) return [];
-    if (isOp(n, 'cast')) return [];
+    if (isOp(n, 'const', 'nodeOutput', 'cast')) return [];
 
     const argIdxs: string[] = n.kind === 'module' ? [] : n.args;
     // Void-block branches may discard this eager arg list and re-emit only guarded state saves.
@@ -1267,7 +1192,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         // vectors
         'bitselect',
         //
-        'extend_i32',
         'extend_i32_u',
         'extend_i32_s',
         'extend_low_i32x4_s',
@@ -1294,10 +1218,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         'trunc_f32_u',
         'trunc_f64_s',
         'trunc_f64_u',
-        'convert_f32_s',
-        'convert_f32_u',
-        'convert_f64_s',
-        'convert_f64_u',
         'convert_i32_s',
         'convert_i32_u',
         'convert_i64_s',
@@ -1574,9 +1494,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       isVoid = true;
     } else if (isOp(n, 'br_if', 'br')) {
       const pDepth = branchTarget(idx, n);
-      const pNode = as(pDepth.node, 'block', 'loop');
       const outIdx = callIdx[pDepth.idx];
-      const targetArgIds = blockArgIds(pDepth.idx, pNode);
       const len = n.args.length - (n.op === 'br_if' ? 1 : 0);
       // getArg returns either one instruction or an instruction list; normalize before scans.
       const asInstrs = (instrs: Instr | Instr[]) => (Array.isArray(instrs) ? instrs : [instrs]);
@@ -1591,22 +1509,6 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
             !isSameLocal(yieldInstrs[i], outIdx[i])
         );
       const saveBranchState = (values: any[]) => {
-        if (!opts.lowerWasm && parallelHazard(n.args.slice(0, len), targetArgIds, changed)) {
-          const outTypes = getRetTypes(pNode.args);
-          const tmp: number[] = [];
-          for (let i = 0; i < outIdx.length; i++) {
-            if (!changed[i]) continue;
-            pushOps(values[i]);
-            tmp[i] = getNextId(outTypes[i] as TypeName, false);
-            ops.push({ TAG: 'local.set', data: BigInt(tmp[i]) });
-          }
-          for (let i = outIdx.length - 1; i >= 0; i--) {
-            if (!changed[i]) continue;
-            ops.push({ TAG: 'local.get', data: BigInt(tmp[i]) });
-            ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
-          }
-          return;
-        }
         for (let i = 0; i < outIdx.length; i++) if (changed[i]) pushOps(values[i]);
         for (let i = outIdx.length - 1; i >= 0; i--)
           if (changed[i]) ops.push({ TAG: 'local.set', data: BigInt(outIdx[i]) });
@@ -1695,8 +1597,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     }
     return ops;
   };
-  let ops = processNode(fnNodeIdx);
-  ops = peepholeInstrs(ops);
+  const ops = processNode(fnNodeIdx);
 
   const res = {
     inputs: fnNode.inputs.map((i) => types.normType(i)),
@@ -1914,7 +1815,6 @@ export const __TEST: Readonly<{ reuseLocals: typeof reuseLocals }> = /* @__PURE_
 });
 
 const peepholeInstrs = (ops: any[]) => {
-  const res = [];
   const intType = (tag: string) =>
     tag.startsWith('i32.') ? 'i32' : tag.startsWith('i64.') ? 'i64' : undefined;
   const cmpOps = 'eq ne lt_s ge_s lt_u ge_u gt_s le_s gt_u le_u'.split(' ');
@@ -1932,75 +1832,71 @@ const peepholeInstrs = (ops: any[]) => {
     const bits = Number(op.slice('store'.length));
     const width = type === 'i32' ? 32 : 64;
     if (!Number.isSafeInteger(bits) || bits <= 0 || bits >= width) return;
-    return (1n << BigInt(bits)) - 1n;
+    return (_1n << BigInt(bits)) - _1n;
   };
-  for (let i = 0; i < ops.length; i++) {
-    const op = ops[i];
-    const next = ops[i + 1];
-    const next2 = ops[i + 2];
-    const next3 = ops[i + 3];
-    const tag = op.TAG;
-    const tag1 = next?.TAG;
-    const tag2 = next2?.TAG;
-    const tag3 = next3?.TAG;
-    const type = intType(tag);
-    const cmp = invertCmp(tag);
-    const mask = tag2 && narrowStoreMask(tag2);
-    const loadSplat =
-      (tag === 'i32.load8_u' || tag === 'i32.load8_s') && tag1 === 'i8x16.splat'
-        ? 'v128.load8_splat'
-        : (tag === 'i32.load16_u' || tag === 'i32.load16_s') && tag1 === 'i16x8.splat'
-          ? 'v128.load16_splat'
-          : (tag === 'i32.load' && tag1 === 'i32x4.splat') ||
-              (tag === 'f32.load' && tag1 === 'f32x4.splat')
-            ? 'v128.load32_splat'
-            : (tag === 'i64.load' && tag1 === 'i64x2.splat') ||
-                (tag === 'f64.load' && tag1 === 'f64x2.splat')
-              ? 'v128.load64_splat'
-              : undefined;
-    if (loadSplat) {
-      // Single-use scalar load immediately splatted to a vector fuses into native load*_splat.
-      res.push({ TAG: loadSplat, data: op.data });
-      i++;
-    } else if (type && tag === `${type}.const` && op.data == 0 && tag1 === `${type}.eq`) {
-      res.push({ TAG: `${type}.eqz` });
-      i++;
-    } else if (cmp && tag1 === 'i32.eqz') {
-      // Integer comparisons produce 0/1; float comparisons are excluded because NaN breaks inverse ordering.
-      res.push({ ...op, TAG: cmp });
-      i++;
-    } else if (tag === 'i32.eqz' && tag1 === 'i32.eqz' && (tag2 === 'br_if' || tag2 === 'select')) {
-      // In condition slots, `eqz(eqz(x))` has the same truthiness as `x` even when `x` is not 0/1.
-      res.push(next2);
-      i += 2;
-    } else if (
-      type &&
-      tag === `${type}.const` &&
-      tag1 === `${type}.and` &&
-      tag2 === `${type}.const` &&
-      tag3 === tag1
-    ) {
-      // Adjacent scalar masks compose; keeping both only burns const/and instructions.
-      const data = BigInt(op.data) & BigInt(next2.data);
-      res.push({ ...op, data: typeof op.data === 'bigint' ? data : Number(data) }, next);
-      i += 3;
-    } else if (
-      type &&
-      tag === `${type}.const` &&
-      tag1 === `${type}.and` &&
-      mask !== undefined &&
-      BigInt(op.data) === mask
-    ) {
-      // Narrow stores already truncate the value, so a matching low-bit mask is dead.
-      res.push(next2);
-      i += 2;
-    } else if (tag === 'local.set' && tag1 === 'local.get' && op.data === next.data) {
-      // Final lowering often materializes reusable values as set/get; tee is the Wasm peephole form.
-      res.push({ TAG: 'local.tee', data: op.data });
-      i++;
-    } else res.push(op);
+  let cur = ops;
+  for (let pass = 0; pass < 4; pass++) {
+    const res = [];
+    let changed = false;
+    for (let i = 0; i < cur.length; i++) {
+      const op = cur[i];
+      const next = cur[i + 1];
+      const next2 = cur[i + 2];
+      const next3 = cur[i + 3];
+      const tag = op.TAG;
+      const tag1 = next?.TAG;
+      const tag2 = next2?.TAG;
+      const tag3 = next3?.TAG;
+      const type = intType(tag);
+      const cmp = invertCmp(tag);
+      const mask = tag2 && narrowStoreMask(tag2);
+      if (type && tag === `${type}.const` && op.data == 0 && tag1 === `${type}.eq`) {
+        res.push({ TAG: `${type}.eqz` });
+        i++;
+        changed = true;
+      } else if (cmp && tag1 === 'i32.eqz') {
+        res.push({ ...op, TAG: cmp });
+        i++;
+        changed = true;
+      } else if (
+        tag === 'i32.eqz' &&
+        tag1 === 'i32.eqz' &&
+        (tag2 === 'br_if' || tag2 === 'select')
+      ) {
+        res.push(next2);
+        i += 2;
+        changed = true;
+      } else if (
+        type &&
+        tag === `${type}.const` &&
+        tag1 === `${type}.and` &&
+        tag2 === `${type}.const` &&
+        tag3 === tag1
+      ) {
+        const data = BigInt(op.data) & BigInt(next2.data);
+        res.push({ ...op, data: typeof op.data === 'bigint' ? data : Number(data) }, next);
+        i += 3;
+        changed = true;
+      } else if (
+        type &&
+        tag === `${type}.const` &&
+        tag1 === `${type}.and` &&
+        mask !== undefined &&
+        BigInt(op.data) === mask
+      ) {
+        res.push(next2);
+        i += 2;
+        changed = true;
+      } else if (tag === 'local.set' && tag1 === 'local.get' && op.data === next.data) {
+        res.push({ TAG: 'local.tee', data: op.data });
+        i++;
+        changed = true;
+      } else res.push(op);
+    }
+    cur = res;
+    if (!changed) break;
   }
-  return res;
+  return cur;
 };
 /**
  * Validates that function has valid memory structure
@@ -2121,36 +2017,14 @@ export function toMod(m: Module<any, any>, opts: CompilerOpts = {}): LoweredModu
   // - we can re-order reads and remove them
   // - write always exist and won't be removed from graph
   // - write position is always the same
-  const layoutMemory = (entries: [string, any][]) => {
-    const memory: Record<string, any> = {};
-    const data: { offset: number; bytes: Uint8Array }[] = [];
-    let memPos = 0;
-    for (const [name, def] of entries) {
-      if (def.kind) {
-        if (memory[name]) throw new Error('memory already defined');
-        const spec = def.opts.batch ? (array as any)(def, {}, BATCH_SIZE) : def;
-        const { pos, opts, pre } = allocateMemSpec(memPos, spec);
-        memory[name] = { ...opts, pre };
-        if (def.init !== undefined) {
-          if (def.init.length > opts.size)
-            throw new RangeError(
-              `memory "${name}" init length ${def.init.length} exceeds segment size ${opts.size}`
-            );
-          if (def.init.length > 0) data.push({ offset: opts.pos, bytes: new Uint8Array(def.init) });
-        }
-        memPos = pos;
-      }
-    }
-    return { memory, data, memPos };
-  };
   const memEntries = Object.entries(mod.memory) as [string, any][];
-  let { memory, data, memPos } = layoutMemory(memEntries);
+  let { memory, data, memPos } = layoutMemory(memEntries, BATCH_SIZE);
   // Node 22 V8 Liftoff miscompiles atomic ops at offsets >= 2^31.
   // If `_worker` would reach >= 2 GiB, place it first so worker atomics stay at low offsets.
   if (memory._worker && memory._worker.pos + memory._worker.size >= 0x80000000) {
     const workerEntry = memEntries.find(([name]) => name === '_worker')!;
     const reordered = [workerEntry, ...memEntries.filter(([name]) => name !== '_worker')];
-    ({ memory, data, memPos } = layoutMemory(reordered));
+    ({ memory, data, memPos } = layoutMemory(reordered, BATCH_SIZE));
   }
   const moduleNode = new ModuleGraph(mod.name, memory, mod, opts);
   const normFnTypes = (lst: TypeName[]) => {
