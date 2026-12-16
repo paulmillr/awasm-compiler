@@ -473,10 +473,7 @@ describe('BigInt', () => {
     const ub = 0x0000_0001_0000_0003_0000_0005_0000_0007n;
     const sa = -0x0123_4567_89ab_cdef_0123_4567_89ab_cdefn;
     const sb = 0x0000_0000_0001_0003_0000_0005_0000_0009n;
-    const vecIn = [
-      0x0102030405060708090a0b0c0d0e0f10n,
-      0x1112131415161718191a1b1c1d1e1f20n,
-    ];
+    const vecIn = [0x0102030405060708090a0b0c0d0e0f10n, 0x1112131415161718191a1b1c1d1e1f20n];
     const swap16 = (x: bigint) => {
       const b = P.U128LE.encode(x);
       return P.U128LE.decode(b.slice().reverse());
