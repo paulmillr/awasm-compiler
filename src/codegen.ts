@@ -879,6 +879,7 @@ export class ModuleGraph {
     if (opts.optimize) curRewrites.optimizeU64 = getRewrite(rewrites.optimize);
 
     if (opts.lowerPatternJS) curRewrites.lowerPatternJS = getRewrite(rewrites.lowerPatternJS);
+    if (opts.optimize) curRewrites.flattenVariadic = getRewrite(rewrites.flattenVariadic);
     const run = (cbs: Record<string, utils.Rewrite<Node>>) => {
       if (!Object.keys(cbs).length) return;
       this.ops.rewrite(cbs);
@@ -972,10 +973,16 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   const usedBy = fn.ops.getUsedBy();
   const singleUsed: Record<NodeIdx, Instr[]> = {};
   const singleUserArgs: Record<NodeIdx, number> = {};
+  const useWasmTee = !!opts.lowerWasm;
+  const teeCache: Record<NodeIdx, { varIdx: number; ops: Instr[] }> = {};
+  const teeSeen = new Set<NodeIdx>();
+  const teeType: Record<NodeIdx, string> = {};
   const isUsedByLoop: Record<NodeIdx, number> = {};
+  const isUsedByBlock: Record<NodeIdx, number> = {};
 
   for (const [i, users] of usedBy) {
     let usedInLoop = 0;
+    let usedInBlock = 0;
     for (const u of users) {
       // Check if used inside loop that on deeper level than node itself, so we don't
       // re-calculate stuff in loop. NOTE: this affects only inlining here,
@@ -986,6 +993,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         const cur = stack[j];
         if (!utils.Path.isParent(iParent, cur.idx)) break;
         if (cur.node.kind === 'loop') usedInLoop++;
+        if (cur.node.kind === 'block') usedInBlock++;
       }
       const n = fn.ops.get(u);
       if (is(n, 'op', 'block', 'loop')) {
@@ -995,6 +1003,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       }
     }
     isUsedByLoop[i] = usedInLoop;
+    isUsedByBlock[i] = usedInBlock;
   }
   // TODO: cleanup, very ugly!
   const getRetTypes = (lst: NodeIdx[]) =>
@@ -1002,6 +1011,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
   const slotPass: Record<NodeIdx, (NodeIdx | undefined)[]> = {};
   const tailLoopBranch = new Map<NodeIdx, NodeIdx>();
   const loopTailSaved = new Set<NodeIdx>();
+  const forcedEager = new Set<NodeIdx>();
   const branchValues = (node: NodeOf<'op'>) =>
     node.op === 'br_if' ? node.args.slice(0, -1) : node.args;
   const branchTarget = (idx: NodeIdx, node: NodeOf<'op'> | number) => {
@@ -1034,12 +1044,94 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     }, targetIdx);
     return res;
   };
+  const controlScopes = (idx: NodeIdx) => {
+    const res = new Set<NodeIdx>();
+    for (const cur of fn.ops.getStack(idx)) if (is(cur.node, 'block', 'loop')) res.add(cur.idx);
+    return res;
+  };
+  const branchSkipsBefore = (scope: NodeIdx, to: NodeIdx) => {
+    let skips = false;
+    fn.ops.iter((cur, curIdx) => {
+      if (skips || utils.Path.cmp(curIdx, to) >= 0 || !isOp(cur, 'br', 'br_if')) return;
+      const target = branchTarget(curIdx, cur);
+      if (target && (target.idx === scope || utils.Path.isParent(target.idx, scope))) skips = true;
+    }, scope);
+    return skips;
+  };
+  const canMoveTeeIntoControl = (from: NodeIdx, to: NodeIdx) => {
+    const fromScopes = controlScopes(from);
+    for (const cur of controlScopes(to)) {
+      if (fromScopes.has(cur)) continue;
+      if (fn.ops.get(cur).kind !== 'block' || branchSkipsBefore(cur, to)) return false;
+    }
+    return true;
+  };
+  const canMoveLoadToConsumer = (from: NodeIdx, to: NodeIdx | undefined) => {
+    if (to === undefined) return false;
+    const load = as(fn.ops.get(from), 'op');
+    if (types.SIMDType.has(load.type)) return false;
+    const owner = fn.ops.exists(to) ? fn.ops.get(to) : undefined;
+    if (
+      !owner ||
+      !isOp(owner) ||
+      !types.IntType.has(owner.type) ||
+      !types.opsVariadic.has(owner.op) ||
+      owner.args.length <= 2
+    )
+      return false;
+    const weakUsers = fn.ops.usedWeak.get(from);
+    if (!weakUsers) return true;
+    for (const user of weakUsers) {
+      if (!fn.ops.exists(user)) continue;
+      if (utils.Path.cmp(to, user) >= 0) return false;
+    }
+    return true;
+  };
+  const collectTeeCache = (instrs: Instr | Instr[], refs = new Set<NodeIdx>()) => {
+    if (Array.isArray(instrs)) for (const instr of instrs) collectTeeCache(instr, refs);
+    else if (instrs?.TAG === 'local.tee_cache') refs.add(instrs.idx);
+    return refs;
+  };
+  const forceEagerTee = (instrs: Instr | Instr[]) => {
+    if (!useWasmTee) return;
+    for (const r of collectTeeCache(instrs)) {
+      if (forcedEager.has(r)) continue;
+      forcedEager.add(r);
+      if (teeCache[r]) forceEagerTee(teeCache[r].ops);
+    }
+  };
+  const weightMemo: Record<string, number> = {};
+  const weightActive = new Set<string>();
+  const graphWeight = (idx: string): number => {
+    const cached = weightMemo[idx];
+    if (cached !== undefined) return cached;
+    if (weightActive.has(idx)) return 1;
+    weightActive.add(idx);
+    const node = fn.ops.get(idx);
+    let res = 1;
+    if (node.kind === 'op') {
+      if (node.op === 'cast' && node.args[0]) res = graphWeight(node.args[0]);
+      else {
+        let child = 0;
+        for (const arg of node.args) child = Math.max(child, graphWeight(arg));
+        const tw = types.SIMDType.has(node.type)
+          ? 4
+          : node.type === 'i64' || node.type === 'u64' || node.type === 'f64'
+            ? 2
+            : 1;
+        res = (node.op === 'const' ? 0 : tw) + child;
+      }
+    }
+    weightActive.delete(idx);
+    return (weightMemo[idx] = res);
+  };
   const isSameLocal = (instrs: Instr | Instr[], localId: number) => {
     const list = Array.isArray(instrs) ? instrs : [instrs];
     return list.length === 1 && list[0]?.TAG === 'local.get' && Number(list[0].data) === localId;
   };
   const processNode = (idx: string) => {
     const getArg = (arg: string, consume: boolean = true) => {
+      if (useWasmTee && teeCache[arg]) return { TAG: 'local.tee_cache', idx: arg, at: idx };
       const n = fn.ops.get(arg) as Node; // const n: utils.TreeNode<Node>
       if (isOp(n, 'nodeOutput')) {
         const sPass = slotPass[n.args[0]]?.[n.opts.pos];
@@ -1104,22 +1196,47 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     // Void-block branches may discard this eager arg list and re-emit only guarded state saves.
     const consumeArgs = !isOp(n, 'br_if', 'br');
     const argInstrs = argIdxs.map((i) => getArg(i, consumeArgs)); // array of objs OR arrays
+    const scoreInstrs = (instrs: any) => {
+      const list = Array.isArray(instrs) ? instrs : [instrs];
+      let cost = 0;
+      let simple = true;
+      for (const op of list) {
+        if (op.TAG.endsWith('.const')) continue;
+        if (op.TAG === 'local.get') {
+          cost += 1;
+          continue;
+        }
+        simple = false;
+        cost += op.TAG.includes('.load') ? 8 : 4;
+      }
+      return { constOnly: cost === 0, cost, len: list.length, simple };
+    };
     const isAtomicMem =
       n.kind === 'op' &&
       n.op.startsWith('atomic') &&
       !['atomic.fence', 'atomic.pause'].includes(n.op);
-    if (!isAtomicMem) pushOps(argInstrs.flat());
+    const scheduleVariadic =
+      isOp(n) && types.IntType.has(n.type) && types.opsVariadic.has(n.op) && argIdxs.length > 2;
+    if (!scheduleVariadic && !isAtomicMem) pushOps(argInstrs.flat());
     let isVoid = false;
 
     const parentNode = as(fn.ops.get(utils.Path.parent(idx).parent), 'function', 'loop', 'block');
     const owners = usedBy.get(idx);
     const ownerCnt = owners?.size || 0;
+    const singleOwner = ownerCnt === 1 ? owners!.values().next().value : undefined;
+    const loadMoveOk = isOp(n, 'load') ? canMoveLoadToConsumer(idx, singleOwner) : true;
     const canInline =
       !n.opts.isMut &&
       !parentNode.outputs.includes(idx) &&
-      !isOp(n, 'load', 'store') &&
+      !isOp(n, 'store') &&
+      loadMoveOk &&
       !isUsedByLoop[idx];
-    const singleUser = ownerCnt === 1 && canInline && singleUserArgs[idx] <= 1;
+    const unsafeTeeControlMove =
+      singleOwner !== undefined && collectTeeCache(argInstrs).size > 0
+        ? !canMoveTeeIntoControl(idx, singleOwner)
+        : false;
+    const singleUser =
+      ownerCnt === 1 && canInline && singleUserArgs[idx] <= 1 && !unsafeTeeControlMove;
 
     const getMemArg = (n: Node) => {
       n = as(n, 'op');
@@ -1158,6 +1275,59 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
     };
 
     const TAG = getNodeTag(n);
+    const emitVariadicSchedule = () => {
+      const items = argIdxs.map((arg, order) => ({
+        instrs: argInstrs[order],
+        score: scoreInstrs(argInstrs[order]),
+        order,
+        weight: graphWeight(arg),
+      }));
+      const emitLeaf = (item: (typeof items)[number]) => pushOps(item.instrs);
+      const emitBalanced = (ordered: typeof items) => {
+        const emit = (start: number, end: number) => {
+          if (end - start === 1) return emitLeaf(ordered[start]);
+          const middle = start + Math.ceil((end - start) / 2);
+          emit(start, middle);
+          emit(middle, end);
+          ops.push({ TAG });
+        };
+        emit(0, ordered.length);
+      };
+      const emitChunked = (ordered: typeof items, width: number) => {
+        for (let start = 0; start < ordered.length; start += width) {
+          const end = Math.min(start + width, ordered.length);
+          for (let pos = start; pos < end; pos++) emitLeaf(ordered[pos]);
+          for (let pos = start + 1; pos < end; pos++) ops.push({ TAG });
+          if (start) ops.push({ TAG });
+        }
+      };
+      const avail = items.map((i) => {
+        const list = Array.isArray(i.instrs) ? i.instrs : [i.instrs];
+        const bareSeenTee =
+          list.length === 1 && list[0]?.TAG === 'local.tee_cache' && teeSeen.has(list[0].idx);
+        return i.score.simple || bareSeenTee ? 0 : i.weight;
+      });
+      for (const i of items) for (const r of collectTeeCache(i.instrs)) teeSeen.add(r);
+      const sorted = items.slice().sort((a, b) => {
+        if (a.score.constOnly !== b.score.constOnly) return a.score.constOnly ? 1 : -1;
+        if (a.score.simple !== b.score.simple) return a.score.simple ? 1 : -1;
+        if (a.weight !== b.weight) return b.weight - a.weight;
+        if (a.score.cost !== b.score.cost) return b.score.cost - a.score.cost;
+        if (a.score.len !== b.score.len) return b.score.len - a.score.len;
+        return a.order - b.order;
+      });
+      const nType = as(n, 'op').type as string;
+      if (nType.includes('64')) {
+        if (!opts.lowerWasm) return emitChunked(sorted, 1);
+        if (!types.SIMDType.has(nType) && items.length >= 5) return emitChunked(items, 3);
+        return emitBalanced(sorted);
+      }
+      if (!types.SIMDType.has(nType)) {
+        if (avail.every((w) => w > 0)) return emitChunked(sorted, 1);
+        return emitChunked(sorted, sorted.length);
+      }
+      emitChunked(items, items.length);
+    };
     if (
       isOp(
         n,
@@ -1258,7 +1428,8 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         'extmul_high_i32x4_s'
       )
     ) {
-      for (let i = 1; i < argIdxs.length; i++) ops.push({ TAG });
+      if (scheduleVariadic) emitVariadicSchedule();
+      else for (let i = 1; i < argIdxs.length; i++) ops.push({ TAG });
     } else if (isOp(n, 'select')) ops.push({ TAG: 'select' });
     else if (isOp(n, 'load', 'store')) {
       const data = getMemArg(n);
@@ -1426,6 +1597,8 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           };
           const hasDeferredRead = (localId: number): boolean => {
             for (const k in singleUsed) if (readsLocal(singleUsed[k], localId)) return true;
+            for (const k in teeCache)
+              if (!forcedEager.has(k) && readsLocal(teeCache[k].ops, localId)) return true;
             return false;
           };
           if (
@@ -1524,10 +1697,20 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           const overwrittenLocals = new Set<number>();
           for (let i = 0; i < len; i++)
             if (changed[i] && outIdx[i] >= 0) overwrittenLocals.add(outIdx[i]);
-          const instrReadsOverwritten = (instrs: Instr | Instr[]): boolean => {
-            if (Array.isArray(instrs)) return instrs.some((op) => instrReadsOverwritten(op));
+          const instrReadsOverwritten = (
+            instrs: Instr | Instr[],
+            seen = new Set<NodeIdx>()
+          ): boolean => {
+            if (Array.isArray(instrs)) return instrs.some((op) => instrReadsOverwritten(op, seen));
             if (!instrs) return false;
-            return instrs.TAG === 'local.get' && overwrittenLocals.has(Number(instrs.data));
+            if (instrs.TAG === 'local.get' && overwrittenLocals.has(Number(instrs.data)))
+              return true;
+            if (instrs.TAG === 'local.tee_cache' && !seen.has(instrs.idx)) {
+              seen.add(instrs.idx);
+              if (teeCache[instrs.idx] && !forcedEager.has(instrs.idx))
+                return instrReadsOverwritten(teeCache[instrs.idx].ops, seen);
+            }
+            return false;
           };
           const condHazard = overwrittenLocals.size > 0 && instrReadsOverwritten(condInstr!);
           if (condHazard) {
@@ -1551,6 +1734,9 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           isVoid = true;
           return ops;
         }
+        // Any tee_cache used inside the conditional guard must materialize before the guard
+        // so later reads after the skipped branch still see an initialized local.
+        for (let i = 0; i < len; i++) if (changed[i]) forceEagerTee(yieldInstrs[i]);
         // requires guard block
         ops.push({ TAG: 'block', data: 'void' }); // guard
         pushOps(condInstr!);
@@ -1592,12 +1778,103 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       // NOTE: this is return type!
       let typeName = types.normType(types.nodeRetType(fn, fn.byIdx(idx)));
       const setId = getNextId(typeName as TypeName, false);
+      const ownersInSameScope = () => {
+        if (!owners || !owners.size) return false;
+        let firstParent: string | undefined;
+        for (const u of owners) {
+          if (firstParent === undefined) firstParent = utils.Path.parent(u).parent;
+          else if (!utils.Path.isParent(firstParent, u)) return false;
+        }
+        return true;
+      };
+      if (
+        useWasmTee &&
+        canInline &&
+        !isUsedByBlock[idx] &&
+        typeName !== 'v128' &&
+        ownersInSameScope()
+      ) {
+        ops.push({ TAG: 'local.tee', data: BigInt(setId) });
+        teeCache[idx] = { varIdx: setId, ops: ops.slice() };
+        teeType[idx] = typeName;
+        return [{ TAG: 'local.tee_src', idx }];
+      }
       varIdx[idx] = setId;
       ops.push({ TAG: 'local.set', data: BigInt(setId) });
     }
     return ops;
   };
-  const ops = processNode(fnNodeIdx);
+  let ops = processNode(fnNodeIdx);
+  if (useWasmTee) {
+    // Expand deferred local.tee markers with placement rule (#12): nested-first-use tees emit
+    // eagerly at source iff not extract-bottomed and (interleaved with another chain or i64).
+    const teeUsed = new Set<NodeIdx>();
+    const eagerIds = new Set<NodeIdx>();
+    const src: Record<NodeIdx, number> = {};
+    const first: Record<NodeIdx, number> = {};
+    const extractMemo: Record<NodeIdx, boolean> = {};
+    const extractBottomed = (k: NodeIdx): boolean => {
+      if (extractMemo[k] !== undefined) return extractMemo[k];
+      extractMemo[k] = false;
+      let res = teeCache[k].ops.some((op) => op.TAG.includes('extract_lane'));
+      for (const r of collectTeeCache(teeCache[k].ops)) res = res || extractBottomed(r);
+      return (extractMemo[k] = res);
+    };
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.TAG === 'local.tee_src') src[op.idx] = i;
+      else if (op.TAG === 'local.tee_cache' && first[op.idx] === undefined) first[op.idx] = i;
+    }
+    const chainParents: Record<NodeIdx, NodeIdx[]> = {};
+    for (const y in teeCache) {
+      for (const r of collectTeeCache(teeCache[y].ops)) {
+        if (!chainParents[r]) chainParents[r] = [];
+        chainParents[r].push(y);
+      }
+    }
+    const markerPos: number[] = Object.values(src).sort((a, b) => a - b);
+    const interleaved = (k: NodeIdx) => {
+      let near = Infinity;
+      for (const p of chainParents[k] || []) {
+        const sp = src[p];
+        if (sp !== undefined && sp > src[k]) near = Math.min(near, sp);
+      }
+      if (near === Infinity) return false;
+      let a = 0;
+      let b = markerPos.length;
+      while (a < b) {
+        const m = (a + b) >> 1;
+        if (markerPos[m] <= src[k]) a = m + 1;
+        else b = m;
+      }
+      return a < markerPos.length && markerPos[a] < near;
+    };
+    for (const k in src) {
+      if (forcedEager.has(k)) {
+        eagerIds.add(k);
+        continue;
+      }
+      if (first[k] !== undefined) continue;
+      if (!extractBottomed(k) && (teeType[k] === 'i64' || interleaved(k))) eagerIds.add(k);
+    }
+    const expandRec = (op: any): any[] => {
+      if (op.TAG === 'local.tee_src') {
+        const { varIdx: vid, ops: bodyOps } = teeCache[op.idx];
+        if (!eagerIds.has(op.idx)) return [];
+        teeUsed.add(op.idx);
+        return [
+          ...bodyOps.slice(0, -1).flatMap(expandRec),
+          { TAG: 'local.set', data: BigInt(vid) },
+        ];
+      }
+      if (op.TAG !== 'local.tee_cache') return [op];
+      const { varIdx: vid, ops: bodyOps } = teeCache[op.idx];
+      if (teeUsed.has(op.idx)) return [{ TAG: 'local.get', data: BigInt(vid), info: 'first' }];
+      teeUsed.add(op.idx);
+      return bodyOps.flatMap(expandRec);
+    };
+    ops = ops.flatMap(expandRec);
+  }
 
   const res = {
     inputs: fnNode.inputs.map((i) => types.normType(i)),

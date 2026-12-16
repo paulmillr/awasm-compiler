@@ -140,6 +140,70 @@ export const pureOpKey = (
   return `${type}|${op}|${keyArgsString(type, op, args)}`;
 };
 
+/**
+ * Flattens single-use nested integer variadic ops within the same scope so the
+ * codegen scheduler can order operands to reduce register pressure.
+ *
+ * @param fn - Function graph being rewritten.
+ * @param opts - Compiler options. {@link CompilerOpts}
+ * @returns Rewrite callback for `TreeDAG.rewrite`.
+ * @example
+ * ```js
+ * import { Module } from '@awasm/compiler/module.js';
+ * import { ModuleGraph } from '@awasm/compiler/codegen.js';
+ * import { flattenVariadic } from '@awasm/compiler/rewrites.js';
+ *
+ * flattenVariadic(new ModuleGraph('demo', {}, new Module('demo'), {}));
+ * ```
+ */
+export function flattenVariadic(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
+  const isPinned = (idx: NodeIdx, parent: Node) => {
+    if (is(parent, 'function', 'block', 'loop') && parent.outputs.includes(idx)) return true;
+    if (is(parent, 'function')) {
+      for (const k in parent.memOps) {
+        const op = parent.memOps[k];
+        if (op.write === idx || op.reads.includes(idx)) return true;
+      }
+    }
+    return false;
+  };
+  return (node, _args, idx) => {
+    if (!isOp(node) || !types.IntType.has(node.type) || !types.opsVariadic.has(node.op)) return;
+    if (!emptyOpts(node.opts)) return;
+    // Keep binary trees for scalar 64-bit Wasm reducers to avoid lengthening live ranges.
+    if (opts.lowerWasm && types.ScalarType.has(node.type) && types.sizeof(node.type) === 8) return;
+    const parentIdx = utils.Path.parent(idx).parent;
+    const parent = fn.ops.get(parentIdx);
+    const out: NodeIdx[] = [];
+    let changed = false;
+    for (const arg of node.args) {
+      const argNode = fn.ops.get(arg);
+      if (
+        isOp(argNode, node.op) &&
+        argNode.type === node.type &&
+        emptyOpts(argNode.opts) &&
+        utils.Path.parent(arg).parent === parentIdx
+      ) {
+        const users = fn.ops.usedBy.get(arg);
+        let times = 0;
+        for (const a of node.args) if (a === arg) times++;
+        if (times === 1 && users?.size === 1 && users.has(idx) && !isPinned(arg, parent)) {
+          out.push(...argNode.args);
+          changed = true;
+          continue;
+        }
+      }
+      out.push(arg);
+    }
+    if (!changed) return;
+    return fn.op(
+      node.type,
+      node.op,
+      out.map((i) => fn.byIdx(i))
+    );
+  };
+}
+
 function loweringUtils(
   fn: ModuleGraph,
   node: Node,
