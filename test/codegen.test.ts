@@ -6782,7 +6782,7 @@ describe('Codegen', () => {
           'v8 = v9;',
           'if ((((v9 >>> 0) < (v0 >>> 0)) | 0)) continue L0;',
           'break L0;}',
-          'return ((((((((((((((v8 + v7) | 0) + v6) | 0) + v5) | 0) + v4) | 0) + v3) | 0) + v2) | 0) + v1) | 0);',
+          'return ((v8 + ((v7 + ((v6 + ((v5 + ((v4 + ((v3 + ((v2 + v1) | 0)) | 0)) | 0)) | 0)) | 0)) | 0)) | 0);',
           '}',
           'const instance = { exports: {run, memory: { buffer: __buf }}};',
           '',
