@@ -165,11 +165,9 @@ function getTypes(mod: any) {
       const lanes = types.lanesOf(toType);
       if (toLane === fromType)
         return [Array.isArray(value) ? value.slice() : new Array(lanes).fill(value)];
-      return [
-        Array.isArray(value)
-          ? value.map((v) => convertVal(toLane, fromType, v)[0])
-          : new Array(lanes).fill(convertVal(toLane, fromType, value)[0]),
-      ];
+      if (Array.isArray(value))
+        return [value.map((v) => convertVal(toLane, fromType, v)[0])];
+      return convertVal(toLane, fromType, value).map((v) => new Array(lanes).fill(v));
     }
     const toLane = types.ScalarOf(toType);
     const fromLane = types.ScalarOf(fromType);
@@ -186,8 +184,7 @@ function getTypes(mod: any) {
       fromLanes === toLanes * 2 &&
       types.sizeof(toLane) === types.sizeof(fromLane) * 2 &&
       IntType.has(toLane) &&
-      IntType.has(fromLane) &&
-      SignedType.has(toLane) === SignedType.has(fromLane)
+      IntType.has(fromLane)
     ) {
       return [
         Array.from({ length: toLanes }, (_, i) => convertVal(toLane, fromLane, value[i])[0]),
@@ -196,6 +193,9 @@ function getTypes(mod: any) {
           (_, i) => convertVal(toLane, fromLane, value[i + toLanes])[0]
         ),
       ];
+    }
+    if (types.sizeof(fromType) === types.sizeof(toType)) {
+      return [decodeLaneBytes(toLane, encodeLaneBytes(fromType, value))];
     }
     throw new Error(`convert(${fromType} -> ${toType}): unsupported`);
   };
@@ -211,22 +211,24 @@ function getTypes(mod: any) {
     if (!Array.isArray(value)) throw new Error(`cast(${fromType} -> ${toType}): expected vector`);
     const fromLane = types.ScalarOf(fromType);
     const toLane = types.ScalarOf(toType);
-    if (types.sizeof(fromLane) !== types.sizeof(toLane))
+    if (
+      types.sizeof(fromLane) !== types.sizeof(toLane) ||
+      types.lanesOf(fromType) !== types.lanesOf(toType) ||
+      types.sizeof(fromType) !== types.sizeof(toType)
+    )
       throw new Error(`cast(${fromType} -> ${toType}): size mismatch`);
-    const fromLanes = types.lanesOf(fromType);
-    const toLanes = types.lanesOf(toType);
-    let out = value.map((v) => castConv(toLane, fromLane, v)[0]);
-    if (toLanes > fromLanes) {
-      const zero = Width64.has(toLane) && IntType.has(toLane) ? { r0: 0, r1: 0 } : 0;
-      for (let i = out.length; i < toLanes; i++) out.push(zero);
-    } else if (toLanes < fromLanes) out = out.slice(0, toLanes);
-    return out;
+    return value.map((v) => castConv(toLane, fromLane, v)[0]);
   };
 
   for (const typeName of ScalarType) {
     const is64 = Width64.has(typeName) && IntType.has(typeName);
     const isSigned = SignedType.has(typeName);
-    const _const = is64 ? (i: number) => split64(isSigned, BigInt(i)) as any : (i: number) => i;
+    const isF32 = typeName === 'f32';
+    const _const = is64
+      ? (i: number) => split64(isSigned, BigInt(i)) as any
+      : isF32
+        ? (i: number) => Math.fround(i)
+        : (i: number) => i;
     const res: Record<string, any> = {};
     for (const op of opsForType(typeName)) {
       const fn = mod[`${typeName}_${op}`];
@@ -366,7 +368,7 @@ function getTypes(mod: any) {
           const maskBytes = encodeVals(mask);
           const out = new Uint8Array(bytes.length);
           for (let i = 0; i < out.length; i++) {
-            const m = maskBytes[i % 16];
+            const m = maskBytes[i];
             if (m >= 16) continue;
             const src = Math.floor(i / 16) * 16 + m;
             if (src < bytes.length) out[i] = bytes[src];
@@ -541,8 +543,10 @@ function memOps(
     const typeSize = types.sizeof(type);
     let isSimd = types.SIMDType.has(type);
     let laneType;
-    if (isSimd) laneType = types.ScalarOf(type);
-    else if (lanes !== 1) {
+    if (isSimd) {
+      if (lanes !== 1) return { offsets, lanes, type: undefined, isSimd: false };
+      laneType = types.ScalarOf(type);
+    } else if (lanes !== 1) {
       const vecType = `${type}x${lanes}` as TypeName;
       if (!types.SIMDType.has(vecType)) return { offsets, lanes, type: undefined, isSimd: false };
       laneType = type;

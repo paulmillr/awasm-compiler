@@ -356,7 +356,7 @@ export function getRegionInfo(
       }
       if (typeof dimSize !== 'number')
         throw new Error('getRegionInfo: symbolic size on non-symbolic path');
-      return checkRegion({ ...getSize(newSpec, false), pos, opts: { ...opts.opts } });
+      return checkRegion({ ...getSize(newSpec, true), pos, opts: { ...opts.opts } });
     } else {
       const res = {
         ...opts.inner,
@@ -1174,6 +1174,7 @@ export function memOps(
     let isSimd = SIMDType.has(type);
     let laneType;
     if (isSimd) {
+      if (lanes !== 1) return { offsets, lanes, type: undefined, isSimd: false };
       laneType = lanesOf(type);
     } else if (lanes !== 1) {
       const vecType = `${type}x${lanes}` as TypeName;
