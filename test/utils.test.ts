@@ -314,7 +314,10 @@ describe('Utils', () => {
     });
     it('rewrite fixpoint, removeUnused chained dead, clone dirtyScopes, and sibling scope check', () => {
       // 1. rewrite converges when pass A changes and pass B does not, and returns true
-      const g = new utils.TreeDAG({ kind: 'module', name: 'rw', nodes: [], outputs: ['0'] }, dagOpts);
+      const g = new utils.TreeDAG(
+        { kind: 'module', name: 'rw', nodes: [], outputs: ['0'] },
+        dagOpts
+      );
       const fn = g.add({ kind: 'function', name: 'f', inputs: [], outputs: [], nodes: [] });
       g.enter(fn);
       const n0 = g.add({ type: 'u32', op: 'const', opts: { value: 2 } });
@@ -343,7 +346,10 @@ describe('Utils', () => {
       );
 
       // 2. removeUnused skips already-removed nodes in toFix (chained weak refs)
-      const g2 = new utils.TreeDAG({ kind: 'module', name: 'ru', nodes: [], outputs: ['0'] }, dagOpts);
+      const g2 = new utils.TreeDAG(
+        { kind: 'module', name: 'ru', nodes: [], outputs: ['0'] },
+        dagOpts
+      );
       const fn2 = g2.add({ kind: 'function', name: 'f', inputs: [], outputs: [], nodes: [] });
       g2.enter(fn2);
       const a = g2.add({ type: 'u32', op: 'const', opts: { id: 'a' } });
@@ -360,7 +366,10 @@ describe('Utils', () => {
       deepStrictEqual(g2.get(live).opts.weak, []);
 
       // 3. clone preserves dirtyScopes
-      const g3 = new utils.TreeDAG({ kind: 'module', name: 'cl', nodes: [], outputs: ['0'] }, dagOpts);
+      const g3 = new utils.TreeDAG(
+        { kind: 'module', name: 'cl', nodes: [], outputs: ['0'] },
+        dagOpts
+      );
       const fn3 = g3.add({ kind: 'function', name: 'f', inputs: [], outputs: [], nodes: [] });
       g3.enter(fn3);
       const first = g3.add({ type: 'u32', op: 'const', opts: { id: 'first' } });
