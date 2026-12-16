@@ -12,7 +12,9 @@ import {
   genRuntimeTypeMod,
   genRuntimeTypes,
   lanesOf,
+  maskType,
   minSimdType,
+  normType,
   TYPE_MOD_OPTS,
   TypeCoders,
 } from '../src/types.ts';
@@ -9760,6 +9762,461 @@ describe('Review regressions', () => {
     deepStrictEqual(highThWasm.segments._worker.byteOffset, 0);
     deepStrictEqual(highThWasm._worker_notify(1, 2), 2);
     deepStrictEqual(highThWasm.segments.spacer.subarray(0, 64), new Uint8Array(64));
+  });
+
+  it('SIMD deep review correctness regressions', () => {
+    // 1. Float <-> Int same-width SIMD to/from must convert numerically (not bitcast)
+    const convMod = new Module('simd_conv_parity')
+      .mem('f32In', array('f32x4', {}, 1))
+      .mem('u32Out', array('u32x4', {}, 2))
+      .mem('f32Out', array('f32x4', {}, 1))
+      .mem('f64In', array('f64x2', {}, 1))
+      .mem('i64Out', array('i64x2', {}, 1))
+      .mem('f32x8In', array('f32x8', {}, 1))
+      .mem('u32x8Out', array('u32x8', {}, 1))
+      .mem('u64x2Out', array('u64x2', {}, 1))
+      .mem('u8x16Out', array('u8x16', {}, 1))
+      .mem('u16x8Out', array('u16x8', {}, 2))
+      .mem('i64x2Out', array('i64x2', {}, 2))
+      .fn('run', [], 'void', (f) => {
+        const { f32x4, u32x4, f64x2, i64x2, f32x8, u32x8, u64x2, u64, u32, u8x16, i8x16, u16x8 } =
+          f.types;
+        const fv = f.memory.f32In[0].get();
+        const uv = f32x4.toN('u32x4', fv);
+        f.memory.u32Out[0].set(uv);
+        f.memory.f32Out[0].set(u32x4.toN('f32x4', uv));
+        f.memory.i64Out[0].set(f64x2.toN('i64x2', f.memory.f64In[0].get()));
+        f.memory.u32x8Out[0].set(f32x8.toN('u32x8', f.memory.f32x8In[0].get()));
+        // u64x2.from('u32', [a, b]) maps per-lane
+        f.memory.u64x2Out[0].set(u64x2.fromN('u32', [u32.const(11), u32.const(22)]));
+        // u32x4.from('u64', x) returns [splat(lo), splat(hi)]
+        const [, hiVec] = u32x4.from('u64', u64.const(0x00000002_00000001n));
+        f.memory.u32Out[1].set(hiVec);
+        // same-size different-lane bitcast u32x4 -> u8x16
+        f.memory.u8x16Out[0].set(u32x4.toN('u8x16', u32x4.const(0x04030201)));
+        // mixed-signedness widening i8x16 -> u16x8 and u32x4 -> i64x2
+        const [wLo, wHi] = i8x16.to('u16x8', i8x16.laneOffsets(-2));
+        f.memory.u16x8Out[0].set(wLo);
+        f.memory.u16x8Out[1].set(wHi);
+        const [iLo, iHi] = u32x4.to('i64x2', u32x4.const(0xffffffff));
+        f.memory.i64x2Out[0].set(iLo);
+        f.memory.i64x2Out[1].set(iHi);
+      });
+    testBoth(convMod, (inst) => {
+      inst.segments.f32In.set(TypeCoders.f32x4.encode([1.5, 2.9, 5.5, 10.1].map(Math.fround)));
+      inst.segments.f64In.set(TypeCoders.f64x2.encode([-3.7, 42.9]));
+      inst.segments.f32x8In.set(
+        TypeCoders.f32x8.encode([1.2, 2.3, 3.4, 4.5, 5.6, 6.7, 7.8, 8.9].map(Math.fround))
+      );
+      inst.run();
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.u32Out.subarray(0, 16)), [1, 2, 5, 10]);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.u32Out.subarray(16, 32)), [2, 2, 2, 2]);
+      deepStrictEqual(TypeCoders.f32x4.decode(inst.segments.f32Out), [1, 2, 5, 10]);
+      deepStrictEqual(TypeCoders.i64x2.decode(inst.segments.i64Out), [-3n, 42n]);
+      deepStrictEqual(TypeCoders.u32x8.decode(inst.segments.u32x8Out), [1, 2, 3, 4, 5, 6, 7, 8]);
+      deepStrictEqual(TypeCoders.u64x2.decode(inst.segments.u64x2Out), [11n, 22n]);
+      deepStrictEqual(
+        TypeCoders.u8x16.decode(inst.segments.u8x16Out),
+        [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]
+      );
+      deepStrictEqual(
+        TypeCoders.u16x8.decode(inst.segments.u16x8Out.subarray(0, 16)),
+        [0xfffe, 0xffff, 0, 1, 2, 3, 4, 5]
+      );
+      deepStrictEqual(
+        TypeCoders.i64x2.decode(inst.segments.i64x2Out.subarray(0, 16)),
+        [0xffffffffn, 0xffffffffn]
+      );
+    });
+
+    // 2. Cross-signedness small-int SIMD <-> scalar conversions preserve sign/zero extension
+    const smallSignMod = new Module('simd_small_signedness')
+      .mem('u8v', array('u8x16', {}, 1))
+      .mem('i8v', array('i8x16', {}, 1))
+      .mem('u8s', array('u8', {}, 1))
+      .mem('i8s', array('i8', {}, 1))
+      .fn('check', [], ['u32', 'u32', 'u32', 'i32'], (f) => {
+        const { u8, i8, u8x16, i8x16, u32, i32 } = f.types;
+        const asI8 = u8x16.toN('i8', f.memory.u8v[0].get());
+        const lt0 = i8.lt(asI8, i8.const(0)); // 0xff -> -1 < 0 => 1
+        const asU8 = i8x16.toN('u8', f.memory.i8v[0].get());
+        const shr1 = u32.fromN('u8', u8.shr(asU8, 1)); // -1 -> 255 >>> 1 => 127
+        const uFromI = u8x16.shr(u8x16.fromN('i8', f.memory.i8s[0].get()), 1);
+        const iFromU = i8x16.shr(i8x16.fromN('u8', f.memory.u8s[0].get()), 1);
+        return [
+          lt0,
+          shr1,
+          u32.fromN('u8', u8x16.extractLane(uFromI, 0)),
+          i32.fromN('i8', i8x16.extractLane(iFromU, 0)),
+        ];
+      });
+    testBoth(smallSignMod, (inst) => {
+      inst.segments.u8v.fill(0xff);
+      inst.segments.i8v.fill(0xff);
+      inst.segments.u8s[0] = 0xff;
+      inst.segments.i8s[0] = 0xff;
+      deepStrictEqual(inst.check(), [1, 127, 127, -1]);
+    });
+
+    // 3. Sub-array swapEndianness get must not overread past row or segment bounds
+    const subSwapMod = new Module('sub_array_swap_bounds')
+      .mem('mat', array('u32', { swapEndianness: true }, 4, 3))
+      .mem('out', array('u32', {}, 3))
+      .fn('readLast', [], 'void', (f) => {
+        f.memory.out.set(f.memory.mat[3].get());
+      });
+    testBothOpts(subSwapMod, { checkBounds: true }, (inst) => {
+      const be = new DataView(inst.segments.mat.buffer, inst.segments.mat.byteOffset, 48);
+      for (let i = 0; i < 12; i++) be.setUint32(i * 4, 0x11223300 + i, false);
+      inst.readLast();
+      deepStrictEqual(P.array(3, P.U32LE).decode(inst.segments.out), [0x11223309, 0x1122330a, 0x1122330b]);
+    });
+
+    // 4. splat(load) fusion must not corrupt scalar load that is also a function/block output
+    const splatPinMod = new Module('splat_load_pinned')
+      .mem('src', array('u32', {}, 4))
+      .mem('dst', array('u32x4', {}, 2))
+      .fn('run', [], ['u32', 'u32'], (f) => {
+        const { u32, u32x4 } = f.types;
+        const x = f.memory.src[0].get();
+        f.memory.dst[0].set(u32x4.splat(x));
+        const [y] = f.block([u32.const(0)], () => {
+          const loaded = f.memory.src[1].get();
+          f.memory.dst[1].set(u32x4.splat(loaded));
+          return [loaded];
+        });
+        return [x, y];
+      });
+    testBoth(splatPinMod, (inst) => {
+      inst.segments.src.set(P.array(4, P.U32LE).encode([0x12345678, 0x9abcdef0, 0, 0]));
+      deepStrictEqual(inst.run().map((n: number) => n >>> 0), [0x12345678, 0x9abcdef0]);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.dst.subarray(0, 16)), [
+        0x12345678, 0x12345678, 0x12345678, 0x12345678,
+      ]);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.dst.subarray(16, 32)), [
+        0x9abcdef0, 0x9abcdef0, 0x9abcdef0, 0x9abcdef0,
+      ]);
+    });
+
+    // 5. Wide SIMD swizzle with distinct upper/lower mask halves + block-carried f32x8 cmp mask
+    const wideMod = new Module('wide_simd_swizzle_cmp')
+      .mem('a', array('u32x8', {}, 1))
+      .mem('mask', array('u32x8', {}, 1))
+      .mem('out', array('u32x8', {}, 2))
+      .mem('fa', array('f32x8', {}, 1))
+      .mem('fb', array('f32x8', {}, 1))
+      .mem('fout', array('f32x8', {}, 1))
+      .fn('run', [], 'void', (f) => {
+        const { u32x8, f32x8 } = f.types;
+        // Dynamic wide swizzle
+        f.memory.out[0].set(u32x8.swizzle(f.memory.a[0].get(), f.memory.mask[0].get()));
+        // Constant wide swizzle with distinct halves
+        const cA = u32x8.laneOffsets(1);
+        const cM = u32x8.replaceLane(u32x8.const(0x03020100), 4, f.types.u32.const(0x07060504));
+        f.memory.out[1].set(u32x8.swizzle(cA, cM));
+        // Wide float comparison mask passed through a block
+        const fa = f.memory.fa[0].get();
+        const fb = f.memory.fb[0].get();
+        const [cmp] = f.block([f32x8.lt(fa, fb)], (m) => [m]);
+        f.memory.fout[0].set(f32x8.select(cmp, fa, fb));
+      });
+    testBoth(wideMod, (inst) => {
+      inst.segments.a.set(TypeCoders.u32x8.encode([10, 20, 30, 40, 50, 60, 70, 80]));
+      // Lower 16B: pick lane 0 (bytes 0..3) into all 4 lanes; Upper 16B: pick lane 5 (bytes 4..7) into all 4 lanes
+      inst.segments.mask.set(
+        TypeCoders.u32x8.encode([
+          0x03020100, 0x03020100, 0x03020100, 0x03020100,
+          0x07060504, 0x07060504, 0x07060504, 0x07060504,
+        ])
+      );
+      inst.segments.fa.set(TypeCoders.f32x8.encode([1, 9, 3, 7, 5, 6, 2, 8]));
+      inst.segments.fb.set(TypeCoders.f32x8.encode([4, 2, 6, 1, 5, 3, 9, 0]));
+      inst.run();
+      deepStrictEqual(TypeCoders.u32x8.decode(inst.segments.out.subarray(0, 32)), [
+        10, 10, 10, 10, 60, 60, 60, 60,
+      ]);
+      deepStrictEqual(TypeCoders.u32x8.decode(inst.segments.out.subarray(32, 64)), [
+        1, 1, 1, 1, 6, 5, 5, 5,
+      ]);
+      deepStrictEqual(TypeCoders.f32x8.decode(inst.segments.fout), [1, 2, 3, 1, 5, 3, 2, 0]);
+    });
+
+    // 6. extmul_low_i32x4_u rewrite + u64x4 -> u32x4 (to_i32_low/high) work in both Wasm and JS
+    const extmulMod = new Module('simd_extmul_and_u64x4_wrap')
+      .mem('a64', array('u64x2', {}, 1))
+      .mem('b64', array('u64x2', {}, 1))
+      .mem('mulOut', array('u64x2', {}, 1))
+      .mem('in64x4', array('u64x4', {}, 1))
+      .mem('out32x4', array('u32x4', {}, 2))
+      .fn('run', [], 'void', (f) => {
+        const { u64x2, u64x4 } = f.types;
+        const m32 = u64x2.const(0xffffffffn);
+        const a = u64x2.and(f.memory.a64[0].get(), m32);
+        const b = u64x2.and(f.memory.b64[0].get(), m32);
+        f.memory.mulOut[0].set(u64x2.mul(a, b));
+        const [lo, hi] = u64x4.to('u32x4', f.memory.in64x4[0].get());
+        f.memory.out32x4[0].set(lo);
+        f.memory.out32x4[1].set(hi);
+      });
+    testBoth(extmulMod, (inst) => {
+      inst.segments.a64.set(TypeCoders.u64x2.encode([0xaaaa_0001_0002n, 0xbbbb_ffff_ffffn]));
+      inst.segments.b64.set(TypeCoders.u64x2.encode([0xcccc_0003_0004n, 0xdddd_0000_0002n]));
+      inst.segments.in64x4.set(
+        TypeCoders.u64x4.encode([
+          0x11111111_22222222n,
+          0x33333333_44444444n,
+          0x55555555_66666666n,
+          0x77777777_88888888n,
+        ])
+      );
+      inst.run();
+      deepStrictEqual(TypeCoders.u64x2.decode(inst.segments.mulOut), [
+        0x0001_0002n * 0x0003_0004n,
+        0xffff_ffffn * 2n,
+      ]);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.out32x4.subarray(0, 16)), [
+        0x22222222, 0x44444444, 0x66666666, 0x88888888,
+      ]);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.out32x4.subarray(16, 32)), [
+        0x11111111, 0x33333333, 0x55555555, 0x77777777,
+      ]);
+    });
+
+    // 7. f32 and f64 .lanes(N) loads/stores + f32x4.const(0.1) in runtime select/shuffle/swapEndianness + bitselect
+    const floatLanesMod = new Module('simd_float_lanes_and_f32_const')
+      .mem('f32s', array('f32', {}, 4, 2))
+      .mem('f64s', array('f64', {}, 2, 2))
+      .mem('u32Mask', array('u32x4', {}, 1))
+      .mem('f32Out', array('f32x4', {}, 3))
+      .fn('run', [], 'void', (f) => {
+        const { f32x4, f64x2 } = f.types;
+        const v32 = f.memory.f32s.lanes(4)[0][0].get();
+        f.memory.f32s.lanes(4)[0][1].set(f32x4.add(v32, f32x4.const(0.5)));
+        const v64 = f.memory.f64s.lanes(2)[0][0].get();
+        f.memory.f64s.lanes(2)[0][1].set(f64x2.add(v64, f64x2.const(1.25)));
+        const a = f32x4.const(0.1);
+        const b = f32x4.const(0.2);
+        f.memory.f32Out[0].set(f32x4.select(f32x4.lt(a, b), a, b));
+        f.memory.f32Out[1].set(f32x4.swapEndianness(f32x4.swapEndianness(a)));
+        // Partial-bit mask on f32x4 (sign bit only = 0x80000000)
+        f.memory.f32Out[2].set(
+          f32x4.select(f.memory.u32Mask[0].get(), f32x4.const(-1), f32x4.const(1))
+        );
+      });
+    testBoth(floatLanesMod, (inst) => {
+      inst.segments.f32s.set(TypeCoders.f32x8.encode([1, 0, 2, 0, 3, 0, 4, 0]));
+      inst.segments.f64s.set(TypeCoders.f64x4.encode([10, 0, 20, 0]));
+      inst.segments.u32Mask.set(TypeCoders.u32x4.encode([0x80000000, 0, 0x80000000, 0]));
+      inst.run();
+      deepStrictEqual(TypeCoders.f32x8.decode(inst.segments.f32s), [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5]);
+      deepStrictEqual(TypeCoders.f64x4.decode(inst.segments.f64s), [10, 11.25, 20, 21.25]);
+      const f01 = Math.fround(0.1);
+      deepStrictEqual(TypeCoders.f32x4.decode(inst.segments.f32Out.subarray(0, 16)), [f01, f01, f01, f01]);
+      deepStrictEqual(TypeCoders.f32x4.decode(inst.segments.f32Out.subarray(16, 32)), [f01, f01, f01, f01]);
+      deepStrictEqual(TypeCoders.f32x4.decode(inst.segments.f32Out.subarray(32, 48)), [-1, 1, -1, 1]);
+    });
+    // Float-typed bitselect condition in Wasm and JS backends
+    const floatCondMod = new Module('simd_float_cond_bitselect')
+      .mem('f32Mask', array('f32x4', {}, 1))
+      .mem('f32Out', array('f32x4', {}, 1))
+      .fn('run', [], 'void', (f) => {
+        const { f32x4 } = f.types;
+        f.memory.f32Out[0].set(
+          f32x4.select(f.memory.f32Mask[0].get() as any, f32x4.const(-1), f32x4.const(1))
+        );
+      });
+    testBothOpts(floatCondMod, { noRuntime: true }, (inst) => {
+      inst.segments.f32Mask.set(TypeCoders.f32x4.encode([-0.0, 0.0, -0.0, 0.0]));
+      inst.run();
+      deepStrictEqual(TypeCoders.f32x4.decode(inst.segments.f32Out), [-1, 1, -1, 1]);
+    });
+
+    // 8. Default toJs handles computed swapEndianness and arbitrary multi-arg/cross-half SIMD shuffles
+    const patMod = new Module('simd_js_patterns')
+      .mem('u32v', array('u32x4', {}, 2))
+      .mem('u64v', array('u64x2', {}, 2))
+      .mem('u32Out', array('u32x4', {}, 2))
+      .mem('u64Out', array('u64x2', {}, 2))
+      .fn('bswapArg', ['u32'], 'u32', (f, x) => f.types.u32.swapEndianness(x))
+      .fn('run', [], 'void', (f) => {
+        const { u32x4, u64x2 } = f.types;
+        const a32 = f.memory.u32v[0].get();
+        const b32 = f.memory.u32v[1].get();
+        f.memory.u32Out[0].set(u32x4.swapEndianness(u32x4.add(a32, b32)));
+        // Byte-level cross-lane / multi-arg shuffle
+        f.memory.u32Out[1].set(
+          u32x4.shuffle(a32, b32, [1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 0])
+        );
+        const a64 = f.memory.u64v[0].get();
+        const b64 = f.memory.u64v[1].get();
+        f.memory.u64Out[0].set(u64x2.swapEndianness(u64x2.add(a64, b64)));
+        // Cross-32-bit-half + multi-arg byte shuffle on u64x2
+        f.memory.u64Out[1].set(
+          u64x2.shuffle(a64, b64, [3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 18, 19, 20, 21, 22, 23])
+        );
+      });
+    testBoth(patMod, (inst) => {
+      deepStrictEqual(inst.bswapArg(0x11223344) >>> 0, 0x44332211);
+      inst.segments.u32v.set(
+        TypeCoders.u32x8.encode([
+          0x04030201, 0x08070605, 0x0c0b0a09, 0x100f0e0d,
+          0x14131211, 0x18171615, 0x1c1b1a19, 0x201f1e1d,
+        ])
+      );
+      inst.segments.u64v.set(
+        TypeCoders.u64x4.encode([
+          0x08070605_04030201n,
+          0x100f0e0d_0c0b0a09n,
+          0x18171615_14131211n,
+          0x201f1e1d_1c1b1a19n,
+        ])
+      );
+      inst.run();
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.u32Out.subarray(16, 32)), [
+        0x05040302, 0x11080706, 0x15141312, 0x01181716,
+      ]);
+      deepStrictEqual(TypeCoders.u64x2.decode(inst.segments.u64Out.subarray(16, 32)), [
+        0x0b0a0908_07060504n,
+        0x18171615_14131211n,
+      ]);
+    });
+
+    // 9. Constant folding: signedness-mismatched splat/replaceLane, guarded div/0, float variadic assoc
+    const foldMod = new Module('simd_const_fold_safety')
+      .mem('u32Out', array('u32x4', {}, 2))
+      .mem('f32Out', array('f32x4', {}, 1))
+      .fn('run', ['u32'], 'void', (f, cond) => {
+        const { i32, u32, u32x4, f32x4 } = f.types;
+        const negAsU = u32.fromN('i32', i32.const(-1));
+        f.memory.u32Out[0].set(u32x4.splat(negAsU));
+        f.memory.u32Out[1].set(u32x4.replaceLane(u32x4.const(0), 2, negAsU));
+        // Untaken constant SIMD div by zero must not crash compiler
+        f.ifElse(cond, [], () => {
+          f.memory.u32Out[0].set(u32x4.div(u32x4.const(1), u32x4.const(0)));
+        });
+        // 3-arg constant float add must evaluate right-to-left: 1e20 + (-1e20 + 1) === 0
+        f.memory.f32Out[0].set(f32x4.add(f32x4.const(1e20), f32x4.const(-1e20), f32x4.const(1)));
+      });
+    testBoth(foldMod, (inst) => {
+      inst.run(0);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.u32Out.subarray(0, 16)), [
+        0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+      ]);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.u32Out.subarray(16, 32)), [
+        0, 0, 0xffffffff, 0,
+      ]);
+      deepStrictEqual(TypeCoders.f32x4.decode(inst.segments.f32Out), [0, 0, 0, 0]);
+    });
+
+    // 10. BigInt SIMD shifts, comparisons, bitselect, cast, swizzle, and type helpers
+    deepStrictEqual(minSimdType('u128'), 'u128x2');
+    deepStrictEqual(minSimdType('i256'), 'i256x2');
+    deepStrictEqual(maskType('u128x2'), 'u128x2');
+    deepStrictEqual(maskType('i128x4'), 'u128x4');
+    deepStrictEqual(maskType('i256x2'), 'u256x2');
+    throws(() => normType('u32x8'), /wide SIMD/);
+    const bigSimdMod = new Module('bigint_simd_ops')
+      .mem('a', array('u128x2', {}, 1))
+      .mem('b', array('u128x2', {}, 1))
+      .mem('out', array('u128x2', {}, 5))
+      .mem('wideIn', array('u32x8', {}, 1))
+      .mem('wideOut', array('u32x8', {}, 1))
+      .mem('u128Out', array('u128', {}, 1))
+      .fn('run', ['i32'], 'void', (f, sh) => {
+        const { u128x2, i128x2, u32x8, u128, u64 } = f.types;
+        const a = f.memory.a[0].get();
+        const b = f.memory.b[0].get();
+        f.memory.out[0].set(u128x2.shl(a, sh));
+        f.memory.out[1].set(u128x2.rotr(u128x2.rotl(a, 13), 13));
+        const cmp = u128x2.lt(a, b);
+        f.memory.out[2].set(u128x2.select(cmp, a, b));
+        const asI = u128x2.castTo('i128x2', a);
+        f.memory.out[3].set(i128x2.castTo('u128x2', asI));
+        // Swizzle reversing bytes inside each 16-byte lane
+        const revMask = u128x2.const(0x00010203_04050607_08090a0b_0c0d0e0fn);
+        f.memory.out[4].set(u128x2.swizzle(a, revMask));
+        // Block carrying both a u32x8 virtual and a u128 virtual
+        const w128 = u128.fromN('u64', [u64.const(7n), u64.const(9n)]);
+        const [vOut, bigOut] = f.block([f.memory.wideIn[0].get(), w128], (v, w) => [
+          u32x8.add(v, u32x8.const(1)),
+          u128.add(w, u128.const(3n)),
+        ]);
+        f.memory.wideOut[0].set(vOut);
+        f.memory.u128Out[0].set(bigOut);
+      });
+    testBothOpts(bigSimdMod, { noRuntime: true, lowerU64: true }, (inst) => {
+      const a0 = 0x01020304_05060708_090a0b0c_0d0e0f10n;
+      const a1 = 0x11121314_15161718_191a1b1c_1d1e1f20n;
+      const b0 = 0x02000000_00000000_00000000_00000000n;
+      const b1 = 0x00000000_00000000_00000000_00000005n;
+      inst.segments.a.set(TypeCoders.u128x2.encode([a0, a1]));
+      inst.segments.b.set(TypeCoders.u128x2.encode([b0, b1]));
+      inst.segments.wideIn.set(TypeCoders.u32x8.encode([10, 20, 30, 40, 50, 60, 70, 80]));
+      inst.run(4);
+      const mask128 = (1n << 128n) - 1n;
+      const rev16 = (v: bigint) => P.U128LE.decode(P.U128LE.encode(v).slice().reverse());
+      deepStrictEqual(TypeCoders.u128x2.decode(inst.segments.out.subarray(0, 32)), [
+        (a0 << 4n) & mask128,
+        (a1 << 4n) & mask128,
+      ]);
+      deepStrictEqual(TypeCoders.u128x2.decode(inst.segments.out.subarray(32, 64)), [a0, a1]);
+      deepStrictEqual(TypeCoders.u128x2.decode(inst.segments.out.subarray(64, 96)), [a0, b1]);
+      deepStrictEqual(TypeCoders.u128x2.decode(inst.segments.out.subarray(96, 128)), [a0, a1]);
+      deepStrictEqual(TypeCoders.u128x2.decode(inst.segments.out.subarray(128, 160)), [
+        rev16(a0),
+        rev16(a1),
+      ]);
+      deepStrictEqual(TypeCoders.u32x8.decode(inst.segments.wideOut), [
+        11, 21, 31, 41, 51, 61, 71, 81,
+      ]);
+      deepStrictEqual(P.U128LE.decode(inst.segments.u128Out), (9n << 64n) + 10n);
+    });
+
+    // 11. Native Wasm SIMD ops emitted directly for neg, abs, min, max, and i8x16.popcnt
+    const nativeSimdMod = new Module('native_simd_ops')
+      .mem('i8v', array('i8x16', {}, 2))
+      .mem('i32v', array('i32x4', {}, 3))
+      .mem('u32v', array('u32x4', {}, 2))
+      .fn('run', [], 'void', (f) => {
+        const { i8x16, i32x4, u32x4 } = f.types;
+        f.memory.i8v[1].set(i8x16.popcnt(f.memory.i8v[0].get()));
+        const a = f.memory.i32v[0].get();
+        const b = f.memory.i32v[1].get();
+        f.memory.i32v[2].set(i32x4.min(i32x4.abs(a), i32x4.neg(b)));
+        f.memory.u32v[1].set(u32x4.max(f.memory.u32v[0].get(), u32x4.const(5)));
+      });
+    const loweredNative = toMod(nativeSimdMod, { lowerWasm: true, optimize: true });
+    const tags = new Set(loweredNative.wasmMod.functions[0].instructions!.map((i: any) => i.TAG));
+    deepStrictEqual(tags.has('i8x16.popcnt'), true);
+    deepStrictEqual(tags.has('i32x4.abs'), true);
+    deepStrictEqual(tags.has('i32x4.neg'), true);
+    deepStrictEqual(tags.has('i32x4.min_s'), true);
+    deepStrictEqual(tags.has('i32x4.max_u'), true);
+    testBoth(nativeSimdMod, (inst) => {
+      inst.segments.i8v.set(new Uint8Array([0, 1, 3, 7, 15, 0xff, 0xaa, 0x55, 0, 0, 0, 0, 0, 0, 0, 0]), 0);
+      inst.segments.i32v.set(TypeCoders.i32x4.encode([-10, 5, -2147483648, 3]), 0);
+      inst.segments.i32v.set(TypeCoders.i32x4.encode([-4, -8, 1, -100]), 16);
+      inst.segments.u32v.set(TypeCoders.u32x4.encode([1, 5, 10, 0xffffffff]), 0);
+      inst.run();
+      deepStrictEqual(Array.from(inst.segments.i8v.subarray(16, 24)), [0, 1, 2, 3, 4, 8, 4, 4]);
+      deepStrictEqual(TypeCoders.i32x4.decode(inst.segments.i32v.subarray(32, 48)), [4, 5, -2147483648, 3]);
+      deepStrictEqual(TypeCoders.u32x4.decode(inst.segments.u32v.subarray(16, 32)), [5, 5, 10, 0xffffffff]);
+    });
+
+    // 12. .lanes(>1) on already-SIMD array does not expose invalid v128.load128_lane
+    const nestedSimdMod = new Module('nested_simd_lanes')
+      .mem('vecs', array('u32x4', {}, 4, 2))
+      .fn('check', [], 'void', (f) => {
+        const view = f.memory.vecs.lanes(4)[0];
+        deepStrictEqual((view as any).type, undefined);
+        // Intermediate proxy still composes with .as8()
+        view.as8().zero();
+      });
+    testBoth(nestedSimdMod, (inst) => {
+      inst.segments.vecs.fill(0x55);
+      inst.check();
+      deepStrictEqual(inst.segments.vecs, new Uint8Array(inst.segments.vecs.length));
+    });
   });
 });
 

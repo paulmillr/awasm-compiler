@@ -866,6 +866,8 @@ export class ModuleGraph {
     if (opts.lowerSIMD) curRewrites.lowerSIMD = getRewrite(rewrites.lowerSIMD);
     curRewrites.lowerSmallInt = getRewrite(rewrites.lowerSmallInt);
     if (!opts.lowerPatternJS) curRewrites.lowerPattern = getRewrite(rewrites.lowerPattern);
+    if (opts.lowerPatternJS || opts.lowerSIMD)
+      curRewrites.lowerPatternJS = getRewrite(rewrites.lowerPatternJS);
     if (opts.optimize) curRewrites.optimizeSIMD = getRewrite(rewrites.optimize);
 
     if (opts.lowerU64) {
@@ -875,7 +877,6 @@ export class ModuleGraph {
     }
     if (opts.optimize) curRewrites.optimizeU64 = getRewrite(rewrites.optimize);
 
-    if (opts.lowerPatternJS) curRewrites.lowerPatternJS = getRewrite(rewrites.lowerPatternJS);
     if (opts.optimize) curRewrites.flattenVariadic = getRewrite(rewrites.flattenVariadic);
     const run = (cbs: Record<string, utils.Rewrite<Node>>) => {
       if (!Object.keys(cbs).length) return;
@@ -1383,6 +1384,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
       const isI32 = n.type === 'i32' || n.type === 'u32';
       const isI64 = n.type === 'i64' || n.type === 'u64';
       const sz = n.opts.size;
+      const isFullSize = sz === types.sizeof(n.type) * 8;
       const validNarrow =
         (isI32 && (sz === 8 || sz === 16)) || (isI64 && (sz === 8 || sz === 16 || sz === 32));
       if (isOp(n, 'load')) {
@@ -1395,7 +1397,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
           if (validNarrow)
             tag = `${isI32 ? 'i32' : 'i64'}.load${sz}_${n.type[0] === 'i' ? 's' : 'u'}`;
           else if (isVec && n.opts.splatLoad) tag = `v128.load${n.opts.splatLoad}_splat`;
-          else if (sz !== undefined && !(isI32 && sz === 32))
+          else if (sz !== undefined && !isFullSize)
             throw new Error(`unknown size load: ${sz} (${n.type})`);
           ops.push({ TAG: tag, data });
         }
@@ -1406,7 +1408,7 @@ function toInstr(fn: ModuleGraph, memory: Memory, opts: CompilerOpts = {}) {
         } else {
           let tag = TAG;
           if (validNarrow) tag = `${isI32 ? 'i32' : 'i64'}.store${sz}`;
-          else if (sz !== undefined && !((isI32 || n.type === 'f32') && sz === 32))
+          else if (sz !== undefined && !isFullSize)
             throw new Error(`unknown size store: ${sz} (${n.type})`);
           ops.push({ TAG: tag, data });
         }

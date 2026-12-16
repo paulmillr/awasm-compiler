@@ -385,7 +385,10 @@ function loweringUtils(
       }
       outParts[k] = fn.op(loType, node.op, ops, utils.deepClone(node.opts));
     }
-    return createVirtual(node.type, outParts);
+    return createVirtual(
+      types.opsCompare.has(node.op) ? types.maskType(node.type) : node.type,
+      outParts
+    );
   }
 
   return { getConst, isVirtual, prev, mapPrev, getArg, mapBlocks, skipNode, elemwiseVirtual, virt };
@@ -450,6 +453,9 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
       throw new Error('atomics are not supported in JS backend: atomic.wait');
     if (bits === 64 && isOp(node, 'wrap_i64')) {
       return prev[0]![0];
+    }
+    if (bits > 64 && isOp(node, 'low_half', 'high_half') && prev[0]) {
+      return prev[0][node.op === 'low_half' ? 0 : 1];
     }
     if (bits === 64 && isOp(node, 'reinterpret_i64'))
       return fn.op(node.type, 'reinterpret_i32', [...prev[0]!]);
@@ -1077,6 +1083,8 @@ export function lowerWideInt(fn: ModuleGraph, _opts: CompilerOpts = {}, bits = 6
       const L = fn.op(lowType, 'reinterpret_f64_low', args);
       const H = fn.op(lowType, 'reinterpret_f64_high', args);
       return fn.op(node.type, 'virtual', [L, H]);
+    } else if (bits > 64 && isOp(node, 'join_half')) {
+      return virt(node.type, args);
     } else if (isOp(node, 'cast')) {
       const A = pairOf(0);
       if (!A) throw new Error('u64.cast: missing prev pair');
@@ -1421,20 +1429,29 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
         const maskBytes = getConst(args[1]) as Uint8Array;
         const out = new Uint8Array(bytes.length);
         for (let i = 0; i < out.length; i++) {
-          const m = maskBytes[i % 16];
+          const m = maskBytes[i];
           if (m >= 16) continue;
           const src = Math.floor(i / 16) * 16 + m;
           if (src < bytes.length) out[i] = bytes[src];
         }
         return fn.op(node.type, 'const', [], { value: out });
       }
-      if (node.op === 'splat') return T.const(getConst(args[0]));
+      const normLaneConst = (laneType: TypeName, raw: any) => {
+        if (types.FloatType.has(laneType))
+          return laneType === 'f32' ? Math.fround(Number(raw)) : Number(raw);
+        const width = types.sizeof(laneType) * 8;
+        const b = types.SignedType.has(laneType)
+          ? BigInt.asIntN(width, BigInt(raw))
+          : BigInt.asUintN(width, BigInt(raw));
+        return width >= 64 ? b : Number(b);
+      };
+      if (node.op === 'splat')
+        return T.const(normLaneConst(types.ScalarOf(node.type), getConst(args[0])));
       if (node.op === 'replace_lane' || node.op === 'extract_lane') {
         const C = types.TypeCoders[node.type];
         const vec = C.decode(getConst(args[0]));
         if (node.op === 'replace_lane') {
-          const value = getConst(args[1]);
-          vec[node.opts.lane] = value;
+          vec[node.opts.lane] = normLaneConst(types.ScalarOf(node.type), getConst(args[1]));
           return fn.op(node.type, 'const', [], { value: C.encode(vec) });
         } else if (node.op === 'extract_lane') {
           return fn.op(types.ScalarOf(node.type), 'const', [], { value: vec[node.opts.lane] });
@@ -1443,16 +1460,26 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
       const typeOps = runtimeTypes[node.type];
       if (!typeOps || !typeOps[node.op]) return;
       const constArgs = args.map(getConst);
-      if (
-        isOp(node, 'div', 'rem') &&
-        types.IntType.has(node.type) &&
-        types.ScalarType.has(node.type)
-      ) {
-        const b = BigInt(constArgs[1]);
-        if (b === _0n) return;
-        if (node.op === 'div' && types.SignedType.has(node.type)) {
-          const min = -(_1n << BigInt(types.sizeof(node.type) * 8 - 1));
-          if (BigInt(constArgs[0]) === min && b === -_1n) return;
+      if (isOp(node, 'div', 'rem') && types.IntType.has(node.type)) {
+        const isSignedDiv = node.op === 'div' && types.SignedType.has(node.type);
+        const checkDiv = (a: bigint, b: bigint, bits: number) => {
+          if (b === _0n) return false;
+          if (isSignedDiv) {
+            const min = -(_1n << BigInt(bits - 1));
+            if (a === min && b === -_1n) return false;
+          }
+          return true;
+        };
+        if (types.ScalarType.has(node.type)) {
+          if (!checkDiv(BigInt(constArgs[0]), BigInt(constArgs[1]), types.sizeof(node.type) * 8))
+            return;
+        } else {
+          const C = types.TypeCoders[node.type];
+          const la = C.decode(constArgs[0] as Uint8Array);
+          const lb = C.decode(constArgs[1] as Uint8Array);
+          const bits = types.sizeof(types.ScalarOf(node.type)) * 8;
+          for (let i = 0; i < la.length; i++)
+            if (!checkDiv(BigInt(la[i]), BigInt(lb[i]), bits)) return;
         }
       }
       let value = typeOps[node.op](...constArgs);
@@ -1541,10 +1568,14 @@ export function optimize(fn: ModuleGraph, opts: CompilerOpts = {}): Rewrite {
           return T.and(...i.map((i) => fn.byIdx(i)));
         });
         const { u32x4 } = fn.types;
+        const srcType = node.type;
         return fn.op(
-          node.type,
+          srcType,
           'extmul_low_i32x4_u',
-          andArgs2.map((i) => u32x4.shuffleLanes(i, i, [0, 2, 0, 2]))
+          andArgs2.map((i) => {
+            const v = u32x4.fromN(srcType, i);
+            return u32x4.shuffleLanes(v, v, [0, 2, 0, 2]);
+          })
         );
       }
     }
@@ -1676,7 +1707,32 @@ export function lowerSIMD(
         return { bits: fn.op('u32', 'smallCast', [v], { from: t }), bitsType: 'u32' as const };
       return { bits: v, bitsType: 'u32' as const };
     };
+    const u64WordsFromBig = (t: TypeName, v: FnOp): FnOp[] => {
+      if (t === 'i128' || t === 'u128') {
+        const uv = t === 'u128' ? v : fn.op('u128', 'cast', [v], { from: 'i128' });
+        return [fn.op('u64', 'low_half', [uv]), fn.op('u64', 'high_half', [uv])];
+      }
+      const uv = t === 'u256' ? v : fn.op('u256', 'cast', [v], { from: 'i256' });
+      const lo = fn.op('u128', 'low_half', [uv]);
+      const hi = fn.op('u128', 'high_half', [uv]);
+      return [...u64WordsFromBig('u128', lo), ...u64WordsFromBig('u128', hi)];
+    };
+    const bigFromU64Words = (t: TypeName, words: FnOp[]): FnOp => {
+      if (t === 'i128' || t === 'u128') {
+        const u = fn.op('u128', 'join_half', [words[0], words[1]]);
+        return t === 'u128' ? u : fn.op('i128', 'cast', [u], { from: 'u128' });
+      }
+      const lo = fn.op('u128', 'join_half', [words[0], words[1]]);
+      const hi = fn.op('u128', 'join_half', [words[2], words[3]]);
+      const u = fn.op('u256', 'join_half', [lo, hi]);
+      return t === 'u256' ? u : fn.op('i256', 'cast', [u], { from: 'u256' });
+    };
     const bytesFromLanes = (t: TypeName, values: FnOp[]) => {
+      if (types.BigIntType.has(t))
+        return bytesFromLanes(
+          'u64',
+          values.flatMap((v) => u64WordsFromBig(t, v))
+        );
       const size = types.sizeof(t);
       const out: FnOp[] = [];
       for (const v of values) {
@@ -1701,14 +1757,21 @@ export function lowerSIMD(
       const count = types.lanesOf(node.type);
       const out: FnOp[] = [];
       const getByte = (i: number) => (i < bytes.length ? bytes[i] : byteZero);
+      const readU64 = (start: number) => {
+        let acc = U64.const(_0n);
+        for (let i = 0; i < 8; i++) {
+          const part = U64.shl(U64.fromN('u32', getByte(start + i)), i * 8);
+          acc = i ? U64.or(acc, part) : part;
+        }
+        return acc;
+      };
       for (let lane = 0; lane < count; lane++) {
         const start = lane * size;
-        if (size > 4) {
-          let acc = U64.const(_0n);
-          for (let i = 0; i < size; i++) {
-            const part = U64.shl(U64.fromN('u32', getByte(start + i)), i * 8);
-            acc = i ? U64.or(acc, part) : part;
-          }
+        if (types.BigIntType.has(t)) {
+          const words = Array.from({ length: size / 8 }, (_, w) => readU64(start + w * 8));
+          out.push(bigFromU64Words(t, words));
+        } else if (size > 4) {
+          const acc = readU64(start);
           if (t === 'f64') out.push(fn.op('f64', 'reinterpret_i64', [acc]));
           else out.push(acc);
         } else {
@@ -1735,9 +1798,16 @@ export function lowerSIMD(
       const src = prev[0];
       if (!fromType || !types.SIMDType.has(fromType)) throw new Error('cast: missing from type');
       if (!src) throw new Error('cast: missing arg');
+      const fromLane = types.ScalarOf(fromType);
+      if (types.BigIntType.has(lType) && types.sizeof(fromLane) === types.sizeof(lType)) {
+        return virt(
+          node.type,
+          src.map((v) => fn.op(lType, 'cast', [v], { from: fromLane }))
+        );
+      }
       return virt(
         node.type,
-        lanesFromBytes(types.ScalarOf(node.type), bytesFromLanes(types.ScalarOf(fromType), src))
+        lanesFromBytes(types.ScalarOf(node.type), bytesFromLanes(fromLane, src))
       );
     } else if (isOp(node, 'swizzle')) {
       const src = prev[0];
@@ -1750,7 +1820,7 @@ export function lowerSIMD(
       const total = bytes.length;
       for (let i = 0; i < total; i++) {
         const chunkBase = Math.floor(i / 16) * 16;
-        const maskVal = maskBytes[i % 16] || byteZero;
+        const maskVal = maskBytes[i] || byteZero;
         let acc = byteZero;
         for (let j = 0; j < 16; j++) {
           const srcIdx = chunkBase + j;
@@ -1762,7 +1832,9 @@ export function lowerSIMD(
       return virt(node.type, lanesFromBytes(lType, outBytes));
     } else if (isOp(node, 'shl', 'shr', 'rotr', 'rotl')) {
       if (args.length !== 2) throw new Error('wrong args length');
-      const shiftArg = lTypeObj.fromN('i32', args[1]);
+      const shiftArg = types.BigIntType.has(lType)
+        ? lTypeObj.fromN(types.SignedType.has(lType) ? 'i32' : 'u32', args[1])
+        : lTypeObj.fromN('i32', args[1]);
       return virt(
         node.type,
         prev[0]!.map((p) => fn.op(lType, node.op, [p, shiftArg]))
@@ -1829,12 +1901,16 @@ export function lowerSIMD(
         const right = isBooleanMask(fn.byIdx(n.args[1]));
         return left && right;
       };
+      const condLaneType = types.ScalarOf(as(fn.ops.get(args[2].idx), 'op').type);
+      const condIsFloat = types.FloatType.has(condLaneType);
+      const condBits = (lane: number) =>
+        condIsFloat ? laneBits(condLaneType, cond[lane]).bits : cond[lane];
       const bitselFloat = (lane: number) => {
         const aBits = laneBits(lType, a[lane]);
         const bBits = laneBits(lType, b[lane]);
         const T = aBits.bitsType === 'u64' ? U64 : U32;
         const axb = T.xor(aBits.bits, bBits.bits);
-        const t = T.and(axb, cond[lane]);
+        const t = T.and(axb, condBits(lane));
         const out = T.xor(bBits.bits, t);
         if (lType === 'f64') return fn.op('f64', 'reinterpret_i64', [out]);
         return fn.op('f32', 'reinterpret_i32', [out]);
@@ -1843,12 +1919,12 @@ export function lowerSIMD(
       for (let lane = 0; lane < lanes; lane++) {
         // Keep the old fast scalar select for comparison masks;
         // arbitrary Wasm masks need bitwise selection.
-        if (isBooleanMask(cond[lane]))
+        if (!condIsFloat && isBooleanMask(cond[lane]))
           nodePrev.push(fn.op(lType, 'select', [b[lane], a[lane], mT.eqz(cond[lane])]));
         else if (types.FloatType.has(lType)) nodePrev.push(bitselFloat(lane));
         else {
           const axb = fn.op(lType, 'xor', [a[lane], b[lane]]);
-          const t = fn.op(lType, 'and', [axb, cond[lane]]);
+          const t = fn.op(lType, 'and', [axb, condBits(lane)]);
           nodePrev.push(fn.op(lType, 'xor', [b[lane], t]));
         }
       }
@@ -1865,6 +1941,7 @@ export function lowerSIMD(
           ...node.opts,
           lane: undefined,
           src: undefined,
+          size: node.opts.size === laneSize * 8 ? undefined : node.opts.size,
           weak,
           strong,
           offset: node.opts.offset || 0,
@@ -1895,6 +1972,7 @@ export function lowerSIMD(
         return fn.op(lType, 'store', [addr, p[node.opts.lane]], {
           ...node.opts,
           lane: undefined,
+          size: node.opts.size === laneSize * 8 ? undefined : node.opts.size,
           weak,
           strong,
           offset: node.opts.offset,
@@ -2259,7 +2337,7 @@ export function lowerVirtualSIMDPairs(fn: ModuleGraph, _opts?: CompilerOpts): Re
       args,
       idx,
       (t) => (t && isPairType(t) ? getNativeType(t) : undefined),
-      (node) => node.kind === 'op' && node.op === 'virtual',
+      (node) => node.kind === 'op' && node.op === 'virtual' && isPairType(node.type),
       (type, parts, opts) => fn.op(type, 'virtual', parts, opts)
     );
     const mb = mapBlocks();
@@ -2418,9 +2496,10 @@ export function lowerVirtualSIMDPairs(fn: ModuleGraph, _opts?: CompilerOpts): Re
       const pattern = node.op === 'to_i32_low' ? [0, 2, 4, 6] : [1, 3, 5, 7];
       const parts = prev[0]!;
       if (!parts || parts.length !== 2) throw new Error('wrap_i64_*: expected 2 parts');
-      return (fn.types[node.opts.type as TypeName] as GetOpsFnOp<any>).shuffleLanes(
-        parts[0],
-        parts[1],
+      const toT = fn.types[node.opts.type as TypeName] as GetOpsFnOp<any>;
+      return toT.shuffleLanes(
+        toT.fromN(nativeType, parts[0]),
+        toT.fromN(nativeType, parts[1]),
         pattern
       );
     } else if (node.op === 'interleave' || node.op === 'deinterleave') {
@@ -2486,11 +2565,11 @@ export function lowerPattern(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite
     }
     return true;
   }
-  return (node, args, idx) => {
+  return (node, args, _idx) => {
     if (node.kind === 'op' && node.op === 'store') {
       const value = as(fn.ops.get(args[1].idx), 'op');
       if (value.op !== 'pattern') return;
-      if (value.args.length !== 1) throw new Error('lowerPattern: multiple args (store)');
+      if (value.args.length !== 1) return;
       if (isswapEndianness(value.opts.pattern) && value.args.length === 1) {
         const n = utils.deepClone(node);
         n.args[1] = value.args[0];
@@ -2499,10 +2578,7 @@ export function lowerPattern(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite
       }
     }
     if (node.kind !== 'op' || node.op !== 'pattern') return;
-    if (args.length !== 1) {
-      console.error('lowerPattern/ARGS', idx, args);
-      throw new Error('lowerPattern: multiple args (load)');
-    }
+    if (args.length !== 1) return;
     if (isDirect(node.opts.pattern) && args.length === 1) return args[0];
     if (args.length === 1) {
       const arg = as(fn.ops.get(args[0].idx), 'op');
@@ -2514,13 +2590,10 @@ export function lowerPattern(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite
           const newIdx = fn.ops.add(n);
           addWeak(fn, args[0].idx, newIdx);
           return fn.byIdx(newIdx);
-        } else {
-          throw new Error('unknown pattern');
         }
+        return;
       }
     }
-    // for others: do rotate and stuff?
-    //throw new Error(`lowerPattern: not implemented! ${node.type}.${node.op}(${idx})`);
     return;
   };
 }
@@ -2772,7 +2845,10 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
           const loadBits = src.opts.size ?? types.sizeof(src.type) * 8;
           if (loadBits === laneBits) {
             const users = fn.ops.getUsedBy().get(srcIdx);
-            if (users && users.size === 1 && users.has(idx)) {
+            const parent = fn.ops.get(utils.Path.parent(srcIdx).parent);
+            const isPinned =
+              is(parent, 'function', 'block', 'loop') && parent.outputs.includes(srcIdx);
+            if (!isPinned && users && users.size === 1 && users.has(idx)) {
               // Fuse single-use scalar load + splat in place so any weak memory-ordering
               // edges from subsequent stores remain attached to the fused load node.
               const opts: Record<string, any> = { ...src.opts, splatLoad: laneBits };
@@ -2788,7 +2864,11 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
         const [valArg, shiftArg] = args;
         const bitWidth = (size / lanes) * 8;
         const shiftNode = fn.ops.get(shiftArg.idx);
-        if (shiftNode.kind !== 'op' || shiftNode.type !== 'i32' || shiftNode.op !== 'const') {
+        if (
+          shiftNode.kind !== 'op' ||
+          (shiftNode.type !== 'i32' && shiftNode.type !== 'u32') ||
+          shiftNode.op !== 'const'
+        ) {
           // throw new Error('wrong shift node');
           const MASK = bitWidth - 1;
           const s = i32.and(shiftArg, i32.const(MASK));
@@ -2826,7 +2906,8 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
         return T.or(T.shl(valArg, shift), shr_u);
       }
       if (
-        ['ctz', 'clz', 'popcnt', 'div', 'rem', 'copysign'].includes(node.op) ||
+        ['ctz', 'clz', 'div', 'rem', 'copysign'].includes(node.op) ||
+        (node.op === 'popcnt' && node.type !== 'i8x16' && node.type !== 'u8x16') ||
         (node.op === 'mul' && (node.type === 'i8x16' || node.type === 'u8x16'))
       ) {
         const laneType = types.ScalarOf(node.type);
@@ -2850,11 +2931,16 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
     if (node.op === 'not' && ['i32', 'u32', 'i64', 'u64'].includes(node.type)) {
       return T.xor(args[0], T.const(types.getMask(node.type)));
     }
-    if (node.op === 'neg' && types.IntType.has(node.type) && types.SignedType.has(node.type))
+    if (
+      node.op === 'neg' &&
+      types.IntType.has(node.type) &&
+      types.SignedType.has(node.type) &&
+      !types.SIMDType.has(node.type)
+    )
       return T.sub(T.const(0), args[0]);
     if (node.op === 'andnot' && !types.SIMDType.has(node.type))
       return T.and(args[0], T.not(args[1]));
-    if (node.op === 'abs' && types.IntType.has(node.type))
+    if (node.op === 'abs' && types.IntType.has(node.type) && !types.SIMDType.has(node.type))
       return T.select(T.ge(args[0], T.const(0)), args[0], T.neg(args[0]));
     if (node.op === 'eqz' && (types.FloatType.has(node.type) || types.SIMDType.has(node.type)))
       return T.eq(args[0], T.const(0));
@@ -2872,7 +2958,11 @@ export function lowerWasm(fn: ModuleGraph, _opts: CompilerOpts = {}): Rewrite {
       const res64 = f64.select(bInf, f64.select(aInf, f64.const(NaN), a64), r64);
       return node.type === 'f32' ? fn.op('f32', 'demote_f64', [res64]) : res64;
     }
-    if (types.IntType.has(node.type) && ['min', 'max'].includes(node.op)) {
+    if (
+      types.IntType.has(node.type) &&
+      ['min', 'max'].includes(node.op) &&
+      (!types.SIMDType.has(node.type) || types.Width64.has(node.type))
+    ) {
       return args.reduce((a, b) => T.select(T[node.op === 'min' ? 'le' : 'ge'](a, b), a, b));
     }
     return;

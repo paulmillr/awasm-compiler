@@ -8,6 +8,8 @@ const _0n = /* @__PURE__ */ BigInt(0);
 const _1n = /* @__PURE__ */ BigInt(1);
 const I64_MASK_N: bigint = /* @__PURE__ */ BigInt(-1);
 const U64_MASK_N: bigint = /* @__PURE__ */ BigInt('0xffffffffffffffff');
+const U128_MASK_N: bigint = /* @__PURE__ */ (_1n << BigInt(128)) - _1n;
+const U256_MASK_N: bigint = /* @__PURE__ */ (_1n << BigInt(256)) - _1n;
 const I_MASK = -1;
 const U32_MASK = 0xffff_ffff;
 const U16_MASK = 0xffff;
@@ -374,10 +376,8 @@ export const addLanes = (type: TypeName, lanes: number): SIMDType =>
 export const minSimdType = (type: TypeName): SIMDType => {
   if (typeof type !== 'string')
     throw new TypeError(`"type" expected string, got type=${typeof type}`);
-  return addLanes(
-    type,
-    TYPES[type].width === 64 ? 2 : TYPES[type].width === 32 ? 4 : TYPES[type].width === 16 ? 8 : 16
-  ) as SIMDType;
+  const w = TYPES[type].width;
+  return addLanes(type, w >= 64 ? 2 : w === 32 ? 4 : w === 16 ? 8 : 16) as SIMDType;
 };
 
 /**
@@ -398,13 +398,17 @@ export const normSignedness = (t: TypeName): TypeName => {
 /** Mask result type for comparisons over a source type. */
 export type MaskType<T extends TypeName> = T extends SIMDType
   ? Extract<
-      `${T extends Width64
-        ? 'u64'
-        : T extends Width32
-          ? 'u32'
-          : T extends Width16
-            ? 'u16'
-            : 'u8'}x${LanesOf<T>}`,
+      `${T extends BigIntType
+        ? T extends `${'i' | 'u'}256x${number}`
+          ? 'u256'
+          : 'u128'
+        : T extends Width64
+          ? 'u64'
+          : T extends Width32
+            ? 'u32'
+            : T extends Width16
+              ? 'u16'
+              : 'u8'}x${LanesOf<T>}`,
       TypeName
     >
   : 'u32';
@@ -421,10 +425,10 @@ export type MaskType<T extends TypeName> = T extends SIMDType
  */
 export const maskType = <T extends TypeName>(type: T): MaskType<T> => {
   if (!SIMDType.has(type)) return 'u32' as MaskType<T>;
-  if (Width64.has(type)) return addLanes('u64', lanesOf(type)) as MaskType<T>;
-  if (Width32.has(type)) return addLanes('u32', lanesOf(type)) as MaskType<T>;
-  if (Width16.has(type)) return addLanes('u16', lanesOf(type)) as MaskType<T>;
-  return addLanes('u8', lanesOf(type)) as MaskType<T>;
+  const w = TYPES[type].width;
+  const scalar =
+    w === 256 ? 'u256' : w === 128 ? 'u128' : w === 64 ? 'u64' : w === 32 ? 'u32' : w === 16 ? 'u16' : 'u8';
+  return addLanes(scalar, lanesOf(type)) as MaskType<T>;
 };
 
 const defSet = <const T extends readonly string[]>(arr: T): LooseSet<T[number]> =>
@@ -743,9 +747,10 @@ function genType<T extends TypeName>(fn: ModuleGraph, name: T): GetOpsFnOp<T> {
     if (opsShifts.has(op)) {
       res[op] = (value: FnOp, shift: number | FnOp) => {
         const { i32 } = fn.types;
-        if (typeof shift === 'number') shift = isBig ? res.const(shift) : i32.const(shift);
+        const bigScalarShift = isBig && !SIMDType.has(name);
+        if (typeof shift === 'number') shift = bigScalarShift ? res.const(shift) : i32.const(shift);
         checkType(fn, name, value);
-        if (!isBig) {
+        if (!bigScalarShift) {
           checkType(fn, 'i32', shift as FnOp);
           if (
             !SIMDType.has(name) &&
@@ -784,7 +789,10 @@ function genType<T extends TypeName>(fn: ModuleGraph, name: T): GetOpsFnOp<T> {
         const value = coder.encode(vals);
         return fn.op(name, 'const', [], { value, type: name });
       },
-      splat: (lhs: FnOp) => fn.op(name, 'splat', [lhs]),
+      splat: (lhs: FnOp) => {
+        checkType(fn, ScalarOf(name), lhs);
+        return fn.op(name, 'splat', [lhs]);
+      },
       shuffle: (lhs: FnOp, rhs: FnOp, pattern: number[]) =>
         fn.op(name, 'shuffle', [lhs, rhs], {
           pattern: SIMDUtils.checkShufflePattern(sizeof(name), pattern),
@@ -792,7 +800,11 @@ function genType<T extends TypeName>(fn: ModuleGraph, name: T): GetOpsFnOp<T> {
       // per lane shuffle (easier to read)
       shuffleLanes: (lhs: FnOp, rhs: FnOp, pattern: number[]) =>
         res.shuffle(lhs, rhs, SIMDUtils.shuffleLanes(laneCoder.size!, pattern, sizeof(name) * 2)),
-      swizzle: (lhs: FnOp, mask: FnOp) => fn.op(name, 'swizzle', [lhs, mask]),
+      swizzle: (lhs: FnOp, mask: FnOp) => {
+        checkType(fn, name, lhs);
+        checkType(fn, name, mask);
+        return fn.op(name, 'swizzle', [lhs, mask]);
+      },
       interleave: (values: FnOp[]) => interleave.encode(checkInterleave(name, values)),
       deinterleave: (values: FnOp[]) => interleave.decode(checkInterleave(name, values)),
       rol: (v: FnOp, k: number) =>
@@ -804,10 +816,13 @@ function genType<T extends TypeName>(fn: ModuleGraph, name: T): GetOpsFnOp<T> {
       ror: (v: FnOp, k: number) => res['rol'](v, (lanes - (k % lanes)) % lanes),
       extractLane: (lhs: FnOp, lane: number) =>
         fn.op(name, 'extract_lane', [lhs], { lane: SIMDUtils.checkLane(lanes, lane) }),
-      replaceLane: (lhs: FnOp, lane: number, laneValue: FnOp) =>
-        fn.op(name, 'replace_lane', [lhs, laneValue], {
+      replaceLane: (lhs: FnOp, lane: number, laneValue: FnOp) => {
+        checkType(fn, name, lhs);
+        checkType(fn, ScalarOf(name), laneValue);
+        return fn.op(name, 'replace_lane', [lhs, laneValue], {
           lane: SIMDUtils.checkLane(lanes, lane),
-        }),
+        });
+      },
       /*
 Pairwise reductions:
 t1 = shuffle1([a,b,c,d])         // [b,*,d,*]
@@ -821,6 +836,10 @@ final = op(t2, t3)               // (a⊕b) ⊕ (c⊕d)
 }
 
 const TYPE_MASKS: Partial<Record<TypeName, number | bigint>> = {
+  i256: I64_MASK_N,
+  u256: U256_MASK_N,
+  i128: I64_MASK_N,
+  u128: U128_MASK_N,
   i64: I64_MASK_N,
   u64: U64_MASK_N,
   i32: I_MASK,
@@ -1016,8 +1035,18 @@ function convert(
     return [f.op(toType, 'wrap_i64', [val]), f.op(toType, 'wrap_i64', [F.shr(val, 32)])];
   } else if (fromType === toType || (!fromSimd && !toSimd && normFrom === normTo)) {
     return Array.isArray(value) ? value : [value];
-  } else if (normFrom === 'i32' && (normTo === 'i64x2' || normTo === 'i64x4')) {
-    return convert(f, 'u64', toType, convert(f, fromType, 'u64', value)[0]);
+  } else if (normFrom === 'i32' && ['i64x2', 'i64x4', 'i64x8', 'i64x16'].includes(normTo)) {
+    const laneType = ScalarOf(toType) as TypeName;
+    if (Array.isArray(value)) {
+      if (value.length !== lanesOf(toType)) throw new Error('lanes!==value.length');
+      return convert(
+        f,
+        laneType,
+        toType,
+        value.map((v) => convert(f, fromType, laneType, v)[0])
+      );
+    }
+    return convert(f, laneType, toType, convert(f, fromType, laneType, value)[0]);
   } else if (normFrom === 'i64' && normTo === 'i32x4') {
     const sType = ScalarOf(toType);
     return convert(f, fromType, sType, value).map((i) => convert(f, sType, toType, i)[0]);
@@ -1035,7 +1064,7 @@ function convert(
     fromSimd &&
     toSimd &&
     lanesOf(fromType) === lanesOf(toType) &&
-    sizeof(fromType) !== sizeof(toType)
+    (sizeof(fromType) !== sizeof(toType) || FloatType.has(fromType) !== FloatType.has(toType))
   ) {
     const lanes = lanesOf(fromType);
     const fromLane = ScalarOf(fromType) as TypeName;
@@ -1054,18 +1083,33 @@ function convert(
         Array.from({ length: lanes }, (_, i) => convs[i][p])
       )
     );
-  } else if (fromSimd && toSimd && sizeof(fromType) === sizeof(toType)) {
+  } else if (
+    fromSimd &&
+    toSimd &&
+    sizeof(fromType) === sizeof(toType) &&
+    BigIntType.has(fromType) === BigIntType.has(toType)
+  ) {
     if (Array.isArray(value)) throw new Error('not supported');
     return [f.op(toType, 'cast', [value], { from: fromType })];
   } else if (normTo.startsWith(`${normFrom}x`)) {
+    const toLane = ScalarOf(toType) as TypeName;
+    const fixLane = (v: FnOp) =>
+      fromType !== toLane && smallScalar(fromType) && smallScalar(toLane)
+        ? f.op(toLane, 'smallCast', [v], { from: fromType })
+        : v;
     if (Array.isArray(value)) {
       if (value.length !== lanesOf(toType)) throw new Error('lanes!==value.length');
-      return [packLanes(T, value)];
+      return [packLanes(T, value.map(fixLane))];
     }
-    return [(T as any).splat(value)];
+    return [(T as any).splat(fixLane(value))];
   } else if (normFrom.startsWith(`${normTo}x`)) {
     if (Array.isArray(value)) return value.flatMap((i) => convert(f, fromType, toType, i));
-    return utils.seq(lanesOf(fromType)).map((i) => F.extractLane(value, i));
+    const fromLane = ScalarOf(fromType) as TypeName;
+    const fixLane = (v: FnOp) =>
+      fromLane !== toType && smallScalar(fromLane) && smallScalar(toType)
+        ? f.op(toType, 'smallCast', [v], { from: fromLane })
+        : v;
+    return utils.seq(lanesOf(fromType)).map((i) => fixLane(F.extractLane(value, i)));
   }
   throw new Error(`convert(${fromType} -> ${toType}): not implemented`);
 }
@@ -1188,7 +1232,11 @@ export type WasmValueType = 'i32' | 'i64' | 'f32' | 'f64' | 'v128';
  * ```
  */
 export function normType(type: TypeName): WasmValueType {
-  if (SIMDType.has(type)) return 'v128';
+  if (SIMDType.has(type)) {
+    if (sizeof(type) !== 16)
+      throw new Error(`normType(${type}): wide SIMD not supported directly in codegen`);
+    return 'v128';
+  }
   if (BigIntType.has(type)) throw new Error(`normType(${type}): big-int not supported in codegen`);
   if (['i8', 'u8', 'i16', 'u16'].includes(type)) return 'i32';
   if (type === 'u32') return 'i32';
@@ -1475,7 +1523,7 @@ export function genRuntimeTypes(): any {
       swizzle: (a: Uint8Array, b: Uint8Array) => {
         const out = new Uint8Array(a.length);
         for (let i = 0; i < out.length; i++) {
-          const m = b[i % 16];
+          const m = b[i];
           if (m < 16) {
             const src = (i & ~15) + m;
             if (src < a.length) out[i] = a[src];
@@ -1486,8 +1534,9 @@ export function genRuntimeTypes(): any {
     };
     for (const op of opsForType(typeName)) {
       if (opsShifts.has(op)) tRes[op] = (v: Uint8Array, s: number) => run(op, v, undefined, s);
-      else if (opsVariadic.has(op) || ops2Arg.has(op))
-        tRes[op] = (...args: Uint8Array[]) => args.reduce((acc, cur) => run(op, acc, cur));
+      else if (opsVariadic.has(op))
+        tRes[op] = (...args: Uint8Array[]) => args.reduceRight((acc, cur) => run(op, cur, acc));
+      else if (ops2Arg.has(op)) tRes[op] = (a: Uint8Array, b: Uint8Array) => run(op, a, b);
       else if (ops1Arg.has(op)) tRes[op] = (v: Uint8Array) => run(op, v);
     }
     return tRes;
