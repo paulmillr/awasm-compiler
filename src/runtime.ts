@@ -328,7 +328,6 @@ function getTypes(mod: any) {
       const virt: Record<string, number> = {};
       const minLanes = types.lanesOf(types.minSimdType(typeName));
       if (minLanes < lanes) virt.pairCount = lanes / minLanes;
-      else if (minLanes > lanes) virt.maskCount = lanes;
       const constVec = (a: any) =>
         Array.isArray(a)
           ? a.map((v) => (is64 && typeof v === 'object' ? v : T.const(v)))
@@ -580,8 +579,10 @@ function memOps(
     let laneType;
     if (isSimd) laneType = types.ScalarOf(type);
     else if (lanes !== 1) {
+      const vecType = `${type}x${lanes}` as TypeName;
+      if (!types.SIMDType.has(vecType)) return { offsets, lanes, type: undefined, isSimd: false };
       laneType = type;
-      type = `${type}x${lanes}`;
+      type = vecType;
       isSimd = true;
     }
     return { offsets, type, laneType, typeSize, isSimd, lanes };

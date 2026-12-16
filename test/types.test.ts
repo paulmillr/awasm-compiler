@@ -298,7 +298,6 @@ describe('Types', () => {
             const M3 = f.memory.state.as8();
             shapes.push({
               types: [T, T2, T3].map((i) => Object.keys(i).sort()),
-              maskCount: T.maskCount,
               pairCount: T.pairCount,
               memory: [
                 M1,

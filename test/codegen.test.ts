@@ -5042,7 +5042,7 @@ describe('Codegen', () => {
       });
       it('simd2', () => {
         for (const type of ['i32', 'u32', 'u64']) {
-          for (const lanes of [2, 4]) {
+          for (const lanes of type === 'u64' ? [2, 4] : [4]) {
             for (const endianess of [false, true]) {
               for (const size of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 25]) {
                 if (!SLOW && size > 9) continue;
@@ -5237,16 +5237,6 @@ describe('Codegen', () => {
                 ),
               ];
             })
-            .fn(`${sign}32_${sign}64_2_2`, [`${sign}32`], [`${sign}64`], (f, arg) => {
-              const i32 = f.getType(`${sign}32`, 2);
-              const i64 = f.getType(`${sign}64`, 2);
-              return [
-                ...f.types[`${sign}64`].from(
-                  i64.name,
-                  i64.fromN(i32.name, i32.fromN(`${sign}32`, arg))
-                ),
-              ];
-            })
             .fn(`${sign}32_${sign}64_4_2`, [`${sign}32`], [`${sign}64`], (f, arg) => {
               const i32 = f.getType(`${sign}32`, 4);
               const i64 = f.getType(`${sign}64`, 2);
@@ -5261,16 +5251,6 @@ describe('Codegen', () => {
             .fn(`${sign}64_${sign}32_1_1`, [`${sign}64`], [`${sign}64`], (f, arg) => {
               const i32 = f.getType(`${sign}32`, 1);
               const i64 = f.getType(`${sign}64`, 1);
-              return [
-                ...f.types[`${sign}32`].from(
-                  i32.name,
-                  i32.from(i64.name, i64.fromN(`${sign}64`, arg))
-                ),
-              ];
-            })
-            .fn(`${sign}64_${sign}32_2_2`, [`${sign}64`], [`${sign}64`], (f, arg) => {
-              const i32 = f.getType(`${sign}32`, 2);
-              const i64 = f.getType(`${sign}64`, 2);
               return [
                 ...f.types[`${sign}32`].from(
                   i32.name,
@@ -5307,7 +5287,6 @@ describe('Codegen', () => {
             BigInt(exp),
             BigInt(exp),
           ]);
-          deepStrictEqual(wasm.i32_i64_2_2(val), [BigInt(exp), BigInt(exp)]);
           deepStrictEqual(wasm.i32_i64_4_2(val), [BigInt(exp), BigInt(exp)]);
         }
         const u32_u64_vec = [
@@ -5326,7 +5305,6 @@ describe('Codegen', () => {
             BigInt(exp),
             BigInt(exp),
           ]);
-          deepStrictEqual(wasm.u32_u64_2_2(val), [BigInt(exp), BigInt(exp)]);
           deepStrictEqual(wasm.u32_u64_4_2(val), [BigInt(exp), BigInt(exp)]);
         }
         // wasm always returns i32
@@ -5342,7 +5320,6 @@ describe('Codegen', () => {
         ];
         for (const [val, exp] of u64_u32_vec) {
           deepStrictEqual(wasm.u64_u32_1_1(val), exp);
-          deepStrictEqual(wasm.u64_u32_2_2(val), [exp[0], exp[0], exp[1], exp[1]]);
           deepStrictEqual(wasm.u64_u32_4_4(val), [
             exp[0],
             exp[0],
@@ -5633,6 +5610,7 @@ describe('Codegen', () => {
       it('interleave basic', () => {
         for (const lanes of [2, 4, 8, 16]) {
           for (const type of ['i32', 'u32', 'i64', 'u64']) {
+            if (lanes === 2 && (type === 'i32' || type === 'u32')) continue;
             for (const sz of [4, 8, 16, 32]) {
               // Interleave is pretty weird in that case
               if (lanes > sz) continue;
@@ -5772,11 +5750,12 @@ describe('Codegen', () => {
         for (const type of ['u32', 'u64', 'i32', 'i64']) {
           const vType = minSimdType(type);
           const mod = new Module('wasm');
+          const laneList = type.endsWith('64') ? [2, 4] : [4];
           const gen = (type, mod) => {
             mod.mem(`state_${type}`, array(type, {}, 1, 10));
-            mod.mem(`state_${type}x2`, array(type, {}, 2, 10));
-            mod.mem(`state_${type}x4`, array(type, {}, 4, 10));
-            for (const lanes of [undefined, 2, 4]) {
+            for (const lanes of laneList)
+              mod.mem(`state_${type}x${lanes}`, array(type, {}, lanes, 10));
+            for (const lanes of [undefined, ...laneList]) {
               const realType = lanes ? `${type}x${lanes}` : type;
               mod.fn(`get_${realType}`, ['i32'], 'void', (fn, pos) => {
                 const T = fn.types[realType];
@@ -5819,7 +5798,7 @@ describe('Codegen', () => {
             const exp3 = mod.segments[`state_${type}`].slice();
             mod[`get_${type}`](2);
             const exp4 = mod.segments[`state_${type}`].slice();
-            for (const lanes of [2, 4]) {
+            for (const lanes of laneList) {
               const vType = `${type}x${lanes}`;
               mod[`get_${vType}`](0);
               deepStrictEqual(
@@ -5854,7 +5833,7 @@ describe('Codegen', () => {
               mod[`get_${type}_${sz}`](2);
               const exp4 = mod.segments[`state_${type}`].slice();
               vec.push(exp1, exp2, exp3, exp4);
-              for (const lanes of [2, 4]) {
+              for (const lanes of laneList) {
                 const vType = `${type}x${lanes}`;
                 mod.segments[`state_${vType}`].fill(0);
                 mod[`get_${vType}_${sz}`](0);
@@ -5890,7 +5869,7 @@ describe('Codegen', () => {
               mod[`get_${type}_${sz}2`](2);
               const exp4 = mod.segments[`state_${type}`].slice();
               vec.push(exp1, exp2, exp3, exp4);
-              for (const lanes of [2, 4]) {
+              for (const lanes of laneList) {
                 const vType = `${type}x${lanes}`;
                 mod.segments[`state_${vType}`].fill(0);
                 mod[`get_${vType}_${sz}2`](0);
@@ -5927,7 +5906,7 @@ describe('Codegen', () => {
               mod[`get_${type}_${sz}3`](2);
               const exp4 = mod.segments[`state_${type}`].slice();
               vec.push(exp1, exp2, exp3, exp4);
-              for (const lanes of [2, 4]) {
+              for (const lanes of laneList) {
                 const vType = `${type}x${lanes}`;
                 mod.segments[`state_${vType}`].fill(0);
                 mod[`get_${vType}_${sz}3`](0);
@@ -5960,12 +5939,11 @@ describe('Codegen', () => {
     });
     it('addr', () => {
       for (const type of ['u32', 'u64', 'i32', 'i64']) {
-        const vType = minSimdType(type);
         const mod = new Module('wasm');
         const size = 18;
         mod.mem('state_scalar', array('u32', {}, size));
-        mod.mem('state_simd2', array('u32', {}, 2, size));
         mod.mem('state_simd4', array('u32', {}, 4, size));
+        mod.mem('state_simd8', array('u32', {}, 8, size));
         const widthName = (n) => (n ? `_${n}` : '');
         for (const width of [undefined, 8, 16, 32]) {
           // TODO: add u64 output lowering in js?
@@ -5976,84 +5954,56 @@ describe('Codegen', () => {
               const mem = fn.memory.state_scalar.as8();
               const x = mem[pos].read(type, width);
 
-              const mem2 = fn.memory.state_simd2.lanes(2)[0].as8();
-              const x2 = mem2[pos].read(type, width);
-
               const mem4 = fn.memory.state_simd4.lanes(4)[0].as8();
               const x4 = mem4[pos].read(type, width);
-              return [x, ...T.from(mem2.type, x2), ...T.from(mem4.type, x4)];
+
+              const mem8 = fn.memory.state_simd8.lanes(8)[0].as8();
+              const x8 = mem8[pos].read(type, width);
+              return [x, ...T.from(mem4.type, x4), ...T.from(mem8.type, x8)];
             });
           }
           mod.fn(`set_${type}${widthName(width)}`, ['i32'], 'void', (fn, pos) => {
             const T = fn.types[type];
-            const T2 = fn.getType(type, 2);
             const T4 = fn.getType(type, 4);
+            const T8 = fn.getType(type, 8);
             const mem = fn.memory.state_scalar.as8();
             mem[pos].write(type, T.const(0xff), width);
-            const mem2 = fn.memory.state_simd2.lanes(2)[0].as8();
-            mem2[pos].write(type, T2.const(0xff), width);
             const mem4 = fn.memory.state_simd4.lanes(4)[0].as8();
             mem4[pos].write(type, T4.const(0xff), width);
+            const mem8 = fn.memory.state_simd8.lanes(8)[0].as8();
+            mem8[pos].write(type, T8.const(0xff), width);
           });
         }
-        const r = [];
         testBoth(mod, (mod) => {
           for (const width of [undefined, 8, 16, 32]) {
             const totalSize = size * 4 - (width ? width / 8 : CODERS[type].size) + 1; // make sure last element stay in bounds.
-            for (let j = 0; j < totalSize; j++) {
-              mod.segments.state_scalar.fill(0);
-              mod.segments.state_simd2.fill(0);
-              mod.segments.state_simd4.fill(0);
-              mod[`set_${type}${widthName(width)}`](j);
-              deepStrictEqual(
-                mod.segments.state_simd2,
-                concatBytes(mod.segments.state_scalar, mod.segments.state_scalar)
-              );
-              deepStrictEqual(
-                mod.segments.state_simd4,
-                concatBytes(
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar
-                )
-              );
-            }
-            for (let j = 0; j < totalSize; j++) {
-              mod.segments.state_scalar.fill(0xaa);
-              mod.segments.state_simd2.fill(0xaa);
-              mod.segments.state_simd4.fill(0xaa);
-              mod[`set_${type}${widthName(width)}`](j);
-              deepStrictEqual(
-                mod.segments.state_simd2,
-                concatBytes(mod.segments.state_scalar, mod.segments.state_scalar)
-              );
-              deepStrictEqual(
-                mod.segments.state_simd4,
-                concatBytes(
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar
-                )
-              );
+            for (const fill of [0, 0xaa]) {
+              for (let j = 0; j < totalSize; j++) {
+                mod.segments.state_scalar.fill(fill);
+                mod.segments.state_simd4.fill(fill);
+                mod.segments.state_simd8.fill(fill);
+                mod[`set_${type}${widthName(width)}`](j);
+                deepStrictEqual(
+                  mod.segments.state_simd4,
+                  concatBytes(...new Array(4).fill(mod.segments.state_scalar))
+                );
+                deepStrictEqual(
+                  mod.segments.state_simd8,
+                  concatBytes(...new Array(8).fill(mod.segments.state_scalar))
+                );
+              }
             }
             if (mod[`get_${type}${widthName(width)}`]) {
               mod.segments.state_scalar.set(utils.seq(size * 4));
-              mod.segments.state_simd2.set(
-                concatBytes(mod.segments.state_scalar, mod.segments.state_scalar)
-              );
               mod.segments.state_simd4.set(
-                concatBytes(
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar,
-                  mod.segments.state_scalar
-                )
+                concatBytes(...new Array(4).fill(mod.segments.state_scalar))
+              );
+              mod.segments.state_simd8.set(
+                concatBytes(...new Array(8).fill(mod.segments.state_scalar))
               );
               for (let j = 0; j < totalSize; j++) {
                 const res = mod[`get_${type}${widthName(width)}`](j);
-                deepStrictEqual(res, new Array(1 + 2 + 4).fill(res[0]));
+                deepStrictEqual(res, new Array(1 + 4 + 8).fill(res[0]));
               }
             }
           }
@@ -8863,31 +8813,6 @@ describe('Review regressions', () => {
     }
   });
 
-  it('lowerVirtualSIMDMask loads only active lanes', () => {
-    const mod = new Module('virtual_mask_load_width')
-      .mem('buf', array('u32', {}, 16_384))
-      .fn('scalar', [], ['u32', 'u32'], (f) => {
-        const src = f.memory.buf.range(16_382, 2).get();
-        return [src[0], src[1]];
-      })
-      .fn('masked', [], ['u32', 'u32'], (f) => {
-        const { u32x2 } = f.types;
-        const [src] = f.memory.buf.range(16_382, 2).as('u32x2').get();
-        return [u32x2.extractLane(src, 0), u32x2.extractLane(src, 1)];
-      });
-    for (const compile of [toJs, toWasm]) {
-      const out = exec(compile(mod, { optimize: false, noRuntime: true } as any));
-      const buf = new Uint32Array(
-        out.segments.buf.buffer,
-        out.segments.buf.byteOffset,
-        out.segments.buf.byteLength / 4
-      );
-      buf.set([1, 2], 16_382);
-      deepStrictEqual(out.scalar(), [1, 2]);
-      deepStrictEqual(out.masked(), [1, 2]);
-    }
-  });
-
   it('lowerVirtualSIMDPairs lowers lane shuffles across native parts', () => {
     const expect = (lanes: number, rhsOffset: number, pattern: number[]) =>
       pattern.map((lane) => (lane < lanes ? lane : rhsOffset + lane - lanes));
@@ -9077,9 +9002,8 @@ describe('Review regressions', () => {
     kBytes.fill(0);
     const wasmInst = exec(toWasm(mod));
     const jsInst = exec(toJs(mod));
-    const jsHexInst = exec(toJs(mod, { wasmAsHex: true }));
     const rtInst = toRuntime(getRuntimeTypeMod, mod)();
-    for (const inst of [wasmInst, jsInst, jsHexInst]) {
+    for (const inst of [wasmInst, jsInst]) {
       deepStrictEqual(inst.segments.k, copy);
       for (let i = 0; i < 4; i++) deepStrictEqual(inst.getK(i) >>> 0, expected[i]);
     }
@@ -9616,16 +9540,6 @@ describe('Review regressions', () => {
         // u8x16.eq must return 0xff per true lane
         f.memory.u8Out[0].set(u8x16.eq(u8x16.laneOffsets(0), u8x16.const(2)));
       })
-      .fn('u64x2ToU32x2', [], 'u32', (f) => {
-        const { u64x2, u32x2 } = f.types;
-        const v = u64x2.fromN('u64', [
-          f.types.u64.const(0x0000_0002_0000_0001n),
-          f.types.u64.const(0x0000_0004_0000_0003n),
-        ]);
-        const [lo, hi] = u64x2.to('u32x2', v);
-        const sum = u32x2.add(lo, hi);
-        return f.types.u32.add(u32x2.extractLane(sum, 0), u32x2.extractLane(sum, 1));
-      })
       .fn('f64ToU32Add', ['f64'], 'u32', (f, x) => {
         const { f64, u32 } = f.types;
         return u32.add(f64.toN('u32', x), u32.const(5));
@@ -9661,7 +9575,6 @@ describe('Review regressions', () => {
         Array.from(inst.segments.u8Out),
         [0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
       );
-      deepStrictEqual(inst.u64x2ToU32x2(), 10);
       deepStrictEqual(inst.f64ToU32Add(12.9), 17);
       deepStrictEqual(inst.loopHeaderBr(5), 15);
     });
@@ -9691,15 +9604,15 @@ describe('Review regressions', () => {
       deepStrictEqual(inst.atomic64(), 3);
     }
 
-    // u32x2.shuffleLanes validates pattern length and integer indices
+    // u32x4.shuffleLanes validates pattern length and integer indices
     throws(() => {
       const bad = new Module('bad_mask_shuffle').fn('f', [], 'u32', (f) => {
-        const { u32x2 } = f.types;
-        const v = u32x2.const(1);
-        return u32x2.extractLane(u32x2.shuffleLanes(v, v, [0]), 0);
+        const { u32x4 } = f.types;
+        const v = u32x4.const(1);
+        return u32x4.extractLane(u32x4.shuffleLanes(v, v, [0]), 0);
       });
       toWasm(bad);
-    }, /pattern length mismatch/);
+    }, /invalid SIMD shuffle pattern length/);
   });
 
   it('memory byteView/rangeView bounds, noPadSize swapEndianness get, signed byte lanes, and worker batch edge cases', () => {

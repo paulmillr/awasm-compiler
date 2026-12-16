@@ -50,36 +50,21 @@ describe('SmallInt', () => {
       const vec = i8x16.sub(i8x16.splat(i8.const(-1)), i8x16.laneOffsets(0));
       return [i8x16.extractLane(vec, 1)];
     });
-    m.fn('u8x2_select', [], 'u8', (f) => {
-      const T = f.getType('u8', 2);
+    m.fn('u8x16_select', [], 'u8', (f) => {
+      const T = f.getType('u8', 16);
       const a = T.laneOffsets(1);
       const b = T.laneOffsets(3);
       const mask = T.eq(a, b);
       const out = T.select(mask, a, b);
       return [T.extractLane(out, 0)];
     });
-    m.fn('u16x2_select', [], 'u16', (f) => {
-      const T = f.getType('u16', 2);
+    m.fn('u16x8_select', [], 'u16', (f) => {
+      const T = f.getType('u16', 8);
       const a = T.laneOffsets(5);
       const b = T.laneOffsets(7);
       const mask = T.eq(a, b);
       const out = T.select(mask, a, b);
       return [T.extractLane(out, 0)];
-    });
-    m.fn('u8x4_lane', [], 'u8', (f) => {
-      const T = f.getType('u8', 4);
-      const vec = T.laneOffsets(10);
-      return [T.extractLane(vec, 2)];
-    });
-    m.fn('u8x8_lane', [], 'u8', (f) => {
-      const T = f.getType('u8', 8);
-      const vec = T.laneOffsets(20);
-      return [T.extractLane(vec, 7)];
-    });
-    m.fn('u16x4_lane', [], 'u16', (f) => {
-      const T = f.getType('u16', 4);
-      const vec = T.laneOffsets(100);
-      return [T.extractLane(vec, 3)];
     });
     m.fn('aes_like', [], 'u8', (f) => {
       const { u8, u8x16 } = f.types;
@@ -93,11 +78,8 @@ describe('SmallInt', () => {
     testBoth(m, (mod) => {
       deepStrictEqual(mod.swz0(), 15);
       deepStrictEqual(mod.laneSigned(), -2);
-      deepStrictEqual(mod.u8x2_select(), 3);
-      deepStrictEqual(mod.u16x2_select(), 7);
-      deepStrictEqual(mod.u8x4_lane(), 12);
-      deepStrictEqual(mod.u8x8_lane(), 27);
-      deepStrictEqual(mod.u16x4_lane(), 103);
+      deepStrictEqual(mod.u8x16_select(), 3);
+      deepStrictEqual(mod.u16x8_select(), 7);
       deepStrictEqual(mod.aes_like(), 0x67);
     });
   });
@@ -370,12 +352,6 @@ describe('SmallInt', () => {
       const out = u32x8.toN('u16x8', vec);
       return [u16x8.extractLane(out, 6)];
     });
-    m.fn('u16x8_to_u8x8_parts_lane', [], ['u8', 'u8'], (f) => {
-      const { u16x8, u8x8 } = f.types;
-      const vec = u16x8.laneOffsets(0x100);
-      const parts = u16x8.to('u8x8', vec);
-      return [u8x8.extractLane(parts[0], 3), u8x8.extractLane(parts[1], 3)];
-    });
     m.fn('u8x16_to_u16x8_parts_lane', [], ['u16', 'u16'], (f) => {
       const { u8x16, u16x8 } = f.types;
       const vec = u8x16.laneOffsets(0);
@@ -430,30 +406,6 @@ describe('SmallInt', () => {
       const out = i32x8.toN('i16x8', vec);
       return [i16x8.extractLane(out, 0)];
     });
-    m.fn('u16x2_to_u32x2_lane_offsets', [], 'u32', (f) => {
-      const { u16x2, u32x2 } = f.types;
-      const vec = u16x2.laneOffsets(0x1000);
-      const out = u16x2.toN('u32x2', vec);
-      return [u32x2.extractLane(out, 1)];
-    });
-    m.fn('u32x2_to_u16x2_lane_offsets', [], 'u16', (f) => {
-      const { u32x2, u16x2 } = f.types;
-      const vec = u32x2.laneOffsets(0x10000);
-      const out = u32x2.toN('u16x2', vec);
-      return [u16x2.extractLane(out, 1)];
-    });
-    m.fn('i16x2_to_i32x2_lane_offsets', [], 'i32', (f) => {
-      const { i16x2, i32x2 } = f.types;
-      const vec = i16x2.laneOffsets(-5);
-      const out = i16x2.toN('i32x2', vec);
-      return [i32x2.extractLane(out, 1)];
-    });
-    m.fn('i32x2_to_i16x2_lane_offsets', [], 'i16', (f) => {
-      const { i32x2, i16x2 } = f.types;
-      const vec = i32x2.laneOffsets(0x1ffff);
-      const out = i32x2.toN('i16x2', vec);
-      return [i16x2.extractLane(out, 0)];
-    });
     m.fn('u8x16_to_i8x16_lane', [], 'i8', (f) => {
       const { u8, u8x16, i8x16 } = f.types;
       const vec = u8x16.splat(u8.const(0xff));
@@ -506,7 +458,6 @@ describe('SmallInt', () => {
       deepStrictEqual(mod.u32x8_to_u16x8_lane(), 0xffff);
       deepStrictEqual(mod.u16x8_to_u32x8_lane_offsets(), 0x106);
       deepStrictEqual(mod.u32x8_to_u16x8_lane_offsets(), 6);
-      deepStrictEqual(mod.u16x8_to_u8x8_parts_lane(), [3, 1]);
       deepStrictEqual(mod.u8x16_to_u16x8_parts_lane(), [3, 11]);
       deepStrictEqual(mod.u16x8_to_u32x4_parts_lane(), [0x102, 0x106]);
       deepStrictEqual(u32(mod.u8x16_to_u32x16_lane()), 0xff);
@@ -516,10 +467,6 @@ describe('SmallInt', () => {
       deepStrictEqual(mod.u32x16_to_u16x16_lane(), 0xffff);
       deepStrictEqual(mod.i16x8_to_i32x8_lane_offsets(), -1);
       deepStrictEqual(mod.i32x8_to_i16x8_lane_offsets(), -1);
-      deepStrictEqual(mod.u16x2_to_u32x2_lane_offsets(), 0x1001);
-      deepStrictEqual(mod.u32x2_to_u16x2_lane_offsets(), 1);
-      deepStrictEqual(mod.i16x2_to_i32x2_lane_offsets(), -4);
-      deepStrictEqual(mod.i32x2_to_i16x2_lane_offsets(), -1);
       deepStrictEqual(mod.u8x16_to_i8x16_lane(), -1);
       deepStrictEqual(mod.u16x8_to_i16x8_lane(), -1);
     });

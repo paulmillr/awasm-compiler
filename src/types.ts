@@ -55,27 +55,14 @@ const TYPES = {
   i256:  { signed: true,  float: false, width: 256, lanes: 1 },
   u256:  { signed: false, float: false, width: 256, lanes: 1 },
   // SIMD 8-bit
-  i8x2:  { signed: true,  float: false, width: 8,  lanes: 2 },
-  u8x2:  { signed: false, float: false, width: 8,  lanes: 2 },
-  i8x4:  { signed: true,  float: false, width: 8,  lanes: 4 },
-  u8x4:  { signed: false, float: false, width: 8,  lanes: 4 },
-  i8x8:  { signed: true,  float: false, width: 8,  lanes: 8 },
-  u8x8:  { signed: false, float: false, width: 8,  lanes: 8 },
   i8x16: { signed: true,  float: false, width: 8,  lanes: 16 },
   u8x16: { signed: false, float: false, width: 8,  lanes: 16 },
   // SIMD 16-bit
-  i16x2: { signed: true,  float: false, width: 16, lanes: 2 },
-  u16x2: { signed: false, float: false, width: 16, lanes: 2 },
-  i16x4: { signed: true,  float: false, width: 16, lanes: 4 },
-  u16x4: { signed: false, float: false, width: 16, lanes: 4 },
   i16x8: { signed: true,  float: false, width: 16, lanes: 8 },
   u16x8: { signed: false, float: false, width: 16, lanes: 8 },
   i16x16:{ signed: true,  float: false, width: 16, lanes: 16 },
   u16x16:{ signed: false, float: false, width: 16, lanes: 16 },
   // SIMD 32-bit
-  i32x2: { signed: true,  float: false, width: 32, lanes: 2 },
-  u32x2: { signed: false, float: false, width: 32, lanes: 2 },
-  f32x2: { signed: true,  float: true,  width: 32, lanes: 2 },
   i32x4: { signed: true,  float: false, width: 32, lanes: 4 },
   u32x4: { signed: false, float: false, width: 32, lanes: 4 },
   f32x4: { signed: true,  float: true,  width: 32, lanes: 4 },
@@ -1023,28 +1010,6 @@ function convert(
       f.op(toType, `extend_high_i32x4${sign}`, [value]),
     ];
   } else if (
-    (fromType === 'i32x2' || fromType === 'u32x2') &&
-    (toType === 'i64x2' || toType === 'u64x2')
-  ) {
-    if (Array.isArray(value)) throw new Error('non implemented');
-    const sign = fromType.startsWith('i') ? '_s' : '_u';
-    return [f.op(toType, `extend_low_i32x4${sign}`, [value])];
-  } else if (
-    (fromType === 'u64x2' || fromType === 'i64x2') &&
-    (toType === 'u32x2' || toType === 'i32x2')
-  ) {
-    const { u32x4 } = f.types;
-    const zero = u32x4.const(0);
-    if (Array.isArray(value)) throw new Error('not supported');
-    return [
-      f.op(toType, 'shuffle', [value, zero], {
-        pattern: SIMDUtils.shuffleLanes(4, [0, 2, 4, 4], 32),
-      }),
-      f.op(toType, 'shuffle', [value, zero], {
-        pattern: SIMDUtils.shuffleLanes(4, [1, 3, 4, 4], 32),
-      }),
-    ];
-  } else if (
     (fromType === 'u64x4' || fromType === 'i64x4') &&
     (toType === 'u32x4' || toType === 'i32x4')
   ) {
@@ -1099,10 +1064,7 @@ function convert(
     // TODO: simplify this?
     const t = convert(f, fromType, 'u64', value)[0];
     return convert(f, 'u64', toType, t);
-  } else if (
-    ['i64', 'u64'].includes(fromType) &&
-    ['u32x4', 'i32x4', 'u32x2', 'i32x2'].includes(toType)
-  ) {
+  } else if (['i64', 'u64'].includes(fromType) && ['u32x4', 'i32x4'].includes(toType)) {
     const sType = toType.split('x')[0] as TypeName;
     const chunks = convert(f, fromType, sType, value);
     return chunks.map((i) => convert(f, sType, toType, i)[0]);
@@ -1237,35 +1199,6 @@ function genSIMDPairs<T extends TypeName>(f: ModuleGraph, typeName: T): GetOpsFn
 function genSIMDBigInt<T extends TypeName>(f: ModuleGraph, typeName: T): GetOpsFnOp<T> {
   return genType(f, typeName) as GetOpsFnOp<T>;
 }
-
-function genSIMDMask<T extends TypeName>(f: ModuleGraph, typeName: T): GetOpsFnOp<T> {
-  const res: Record<string, any> = genType(f, typeName);
-  const count = lanesOf(typeName);
-  const nativeType = minSimdType(ScalarOf(typeName));
-  const innerLanes = lanesOf(nativeType);
-  Object.assign(res, {
-    maskCount: count,
-    shuffleLanes: (lhs: FnOp, rhs: FnOp, pattern: number[]) => {
-      utils.aarray(pattern, 'pattern');
-      if (pattern.length !== count)
-        throw new Error(`pattern length mismatch: got ${pattern.length}, expected ${count}`);
-      for (const i of pattern)
-        if (!Number.isSafeInteger(i) || i < 0 || i >= 2 * count)
-          throw new Error(`pattern OOB: ${i} not in [0, ${2 * count})`);
-      const res = pattern.map((i) => Math.floor(i / count) * innerLanes + (i % count));
-      while (res.length < innerLanes) res.push(0); // pad to exact
-      return f.op(typeName, 'shuffle', [lhs, rhs], {
-        pattern: SIMDUtils.shuffleLanes(sizeof(ScalarOf(typeName)), res),
-      });
-    },
-    // Re-uses u64x2 zipper, not generic!
-    interleave: (values: FnOp[]) =>
-      SIMDUtils.interleaveStream(res as any).encode(checkInterleave(typeName, values)),
-    deinterleave: (values: FnOp[]) =>
-      SIMDUtils.interleaveStream(res as any).decode(checkInterleave(typeName, values)),
-  });
-  return res as GetOpsFnOp<T>;
-}
 type AllTypes = { [K in TypeName]: GetOpsFnOp<K> };
 /**
  * Creates operation helpers for every compiler type in one function graph.
@@ -1296,10 +1229,9 @@ export function genTypes(fn: ModuleGraph): AllTypes {
     const nativeLanes = lanesOf(minSimdType(type));
     const laneList = [2, 4, 8, 16];
     for (const lanes of laneList) {
+      if (lanes < nativeLanes) continue;
       const simdType = addLanes(type, lanes);
-      if (nativeLanes < lanes) res[simdType] = genSIMDPairs(fn, simdType);
-      else if (nativeLanes > lanes) res[simdType] = genSIMDMask(fn, simdType);
-      else res[simdType] = genType(fn, simdType);
+      res[simdType] = nativeLanes < lanes ? genSIMDPairs(fn, simdType) : genType(fn, simdType);
     }
   }
   return res as AllTypes;

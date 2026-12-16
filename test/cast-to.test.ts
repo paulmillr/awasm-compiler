@@ -111,10 +111,10 @@ describe('CastTo', () => {
     throws(() => testBoth(m1, () => {}), /cast/);
     const m2 = new Module('castBadSimdLanes');
     m2.fn('bad_simd_lanes', [], 'u8', (f) => {
-      const T8 = f.getType('u8', 8);
-      const vec = T8.laneOffsets(1);
-      const out = T8.castTo('u8x16', vec);
-      return [f.types.u8x16.extractLane(out, 0)];
+      const T16 = f.getType('u8', 16);
+      const vec = T16.laneOffsets(1);
+      const out = T16.castTo('u8x32', vec);
+      return [f.types.u8x32.extractLane(out, 0)];
     });
     throws(() => testBoth(m2, () => {}), /cast/);
   });

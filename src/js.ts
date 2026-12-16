@@ -1,8 +1,8 @@
-import { base64, hex } from '@scure/base';
+import { base64 } from '@scure/base';
 import * as P from 'micro-packed';
 import type { CompilerOpts } from './codegen.ts';
 import type { MemOpts } from './memory.ts';
-import { aarray, chunks, type ElementOf } from './utils.ts';
+import { aarray, type ElementOf } from './utils.ts';
 import { validateDataSegments, wasmMemoryOpts, type WasmModule } from './wasm.ts';
 import { initWorkers } from './workers.ts';
 
@@ -35,12 +35,6 @@ export function genObject(obj: Record<string, any>, deep = true): string {
 
 /** Generated memory segment view descriptors keyed by segment name. */
 export type Segments = Record<string, MemOpts>;
-
-const HEX_LINE_BYTES = 33;
-const hexLiteral = (code: Uint8Array) =>
-  chunks(hex.encode(code).match(/../g) || [], HEX_LINE_BYTES)
-    .map((line) => line.join(' '))
-    .join('\n');
 
 function memSegment(name: string, s: MemOpts) {
   const res: Record<string, string> = {};
@@ -565,10 +559,7 @@ _imports _importsEmbed __buf atob parseInt`.split(/\s+/)
   out += `if (!(__buf instanceof ArrayBuffer)) throw new Error('wrong buffer');\n\n`;
   if (need('memory') || needFill || data.length) out += `const memory = new Uint8Array(__buf);\n`;
   for (const seg of data) {
-    const bytesExpr = opts.wasmAsHex
-      ? `Uint8Array.from(\`\n${hexLiteral(seg.bytes)}\n\`.match(/[0-9a-f]{2}/g), (i) => parseInt(i, 16))`
-      : `Uint8Array.from(atob('${base64.encode(seg.bytes)}'), char => char.charCodeAt(0))`;
-    out += `memory.set(${bytesExpr}, ${seg.offset});\n`;
+    out += `memory.set(Uint8Array.from(atob('${base64.encode(seg.bytes)}'), char => char.charCodeAt(0)), ${seg.offset});\n`;
   }
   const aligned2 = !modMemory.import && (modMemory.size & 1) === 0;
   const aligned4 = !modMemory.import && (modMemory.size & 3) === 0;
@@ -642,15 +633,7 @@ export function wrapWASM(
     const { opts } = wasmMemoryOpts(mod);
     return `new WebAssembly.Memory(${genObject({ initial: opts.initial, maximum: opts.maximum, shared: opts.flags.shared })})`;
   };
-  const codeExpr = opts.wasmAsHex
-    ? `Uint8Array.from(
-\`
-${hexLiteral(code)}
-\`
-  .match(/[0-9a-f]{2}/g),
-  (i) => parseInt(i, 16)
-)`
-    : `Uint8Array.from(atob('${base64.encode(code)}'), char => char.charCodeAt(0))`;
+  const codeExpr = `Uint8Array.from(atob('${base64.encode(code)}'), char => char.charCodeAt(0))`;
   return `
 ${initWorkers(importEmbed, opts)};
 if (!_imports.env._memory) _imports.env._memory = ${wasmMem(mod)};

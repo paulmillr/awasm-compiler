@@ -63,25 +63,11 @@ export type MemOpts = {
 const getArrayCount = (spec: ArraySpec) => ({ count: prod(spec.sizes) });
 
 function getAlignOpts(spec: ArraySpec | StructSpec | ScalarSpec<any>) {
-  let align = spec.opts.align;
-  if (align === undefined) {
-    if (spec.kind === 'scalar') {
-      // Align scalars to size.
-      align = spec.size ? spec.size : sizeof(spec.type);
-    } else if (spec.kind === 'array') {
-      // Arrays default to SIMD-friendly alignment.
-      align = 16;
-    }
-  }
-  let alignEnd = spec.opts.alignEnd;
-  if (alignEnd === undefined) {
-    // Keep vector leftovers from touching outside the region.
-    if (spec.kind === 'array') alignEnd = 16;
-  }
-  align = align === undefined ? 1 : align;
-  alignEnd = alignEnd === undefined ? 1 : alignEnd;
-  const opts: MemoryOpts = omit(spec.opts, 'align', 'alignEnd');
-  return { align, alignEnd, opts };
+  const align =
+    spec.opts.align ??
+    (spec.kind === 'scalar' ? spec.size || sizeof(spec.type) : spec.kind === 'array' ? 16 : 1);
+  const alignEnd = spec.opts.alignEnd ?? (spec.kind === 'array' ? 16 : 1);
+  return { align, alignEnd, opts: omit(spec.opts, 'align', 'alignEnd') as MemoryOpts };
 }
 
 type Aligned = {
@@ -742,6 +728,49 @@ type ProxyContext = {
     offset?: MulExpr;
   };
 };
+function dimsTotal(dims: readonly number[]): number {
+  let t = 1;
+  for (let i = 0; i < dims.length; i++) t *= dims[i] | 0;
+  return t | 0;
+}
+function lin2multi(idx: number, dims: readonly number[]): number[] {
+  const out = new Array(dims.length);
+  for (let k = dims.length - 1; k >= 0; k--) {
+    const d = dims[k] | 0;
+    out[k] = idx % d;
+    idx = (idx / d) | 0;
+  }
+  return out;
+}
+function reshapeFlatToDims<T>(flat: T[], dims: readonly number[]): any[] {
+  let idx = 0;
+  const rec = (d: number): any => {
+    const n = dims[d];
+    const arr = new Array(n);
+    if (d === dims.length - 1) {
+      for (let i = 0; i < n; i++, idx++) arr[i] = flat[idx];
+      return arr;
+    }
+    for (let i = 0; i < n; i++) arr[i] = rec(d + 1);
+    return arr;
+  };
+  const res = rec(0);
+  if (idx !== flat.length) throw new Error('reshape: size mismatch');
+  return res;
+}
+function flattenStrictShape<T>(nested: any, dims: readonly number[], d = 0, out: T[] = []): T[] {
+  if (d === dims.length) {
+    out.push(nested as T);
+    return out;
+  }
+  if (!Array.isArray(nested) || nested.length !== dims[d]) {
+    throw new Error(
+      `set shape mismatch at dim ${d}: expected ${dims[d]}, got ${Array.isArray(nested) ? nested.length : 'non-array'}`
+    );
+  }
+  for (let i = 0; i < dims[d]; i++) flattenStrictShape<T>(nested[i], dims, d + 1, out);
+  return out;
+}
 /**
  * Creates the main proxy interface over a memory region.
  *
@@ -818,85 +847,27 @@ export function memoryProxy(
         const len = u32.sub(PosExpr.evalSymSize(f, end), PosExpr.evalSymSize(f, start));
         return range(start, len);
       };
-      // TODO: fix
-      function dimsTotal(dims: readonly number[]): number {
-        let t = 1;
-        for (let i = 0; i < dims.length; i++) t *= dims[i] | 0;
-        return t | 0;
-      }
-      function lin2multi(idx: number, dims: readonly number[]): number[] {
-        // row-major: dims = [d0, d1, ..., dn-1]
-        const out = new Array(dims.length);
-        for (let k = dims.length - 1; k >= 0; k--) {
-          const d = dims[k] | 0;
-          out[k] = idx % d;
-          idx = (idx / d) | 0;
-        }
-        return out;
-      }
-      function reshapeFlatToDims<T>(flat: T[], dims: readonly number[]): any[] {
-        let idx = 0;
-        const rec = (d: number): any => {
-          const n = dims[d];
-          const arr = new Array(n);
-          if (d === dims.length - 1) {
-            for (let i = 0; i < n; i++, idx++) arr[i] = flat[idx];
-            return arr;
-          }
-          for (let i = 0; i < n; i++) arr[i] = rec(d + 1);
-          return arr;
-        };
-        const res = rec(0);
-        if (idx !== flat.length) throw new Error('reshape: size mismatch');
-        return res;
-      }
-      function flattenStrictShape<T>(
-        nested: any,
-        dims: readonly number[],
-        d = 0,
-        out: T[] = []
-      ): T[] {
-        if (d === dims.length) {
-          out.push(nested as T);
-          return out;
-        }
-        if (!Array.isArray(nested) || nested.length !== dims[d]) {
-          throw new Error(
-            `set shape mismatch at dim ${d}: expected ${dims[d]}, got ${Array.isArray(nested) ? nested.length : 'non-array'}`
-          );
-        }
-        for (let i = 0; i < dims[d]; i++) flattenStrictShape<T>(nested[i], dims, d + 1, out);
-        return out;
-      }
       const elem = region.spec.type;
       const dims: number[] = (region.spec.sizes || []) as number[];
       if (elem && elem.kind === 'struct') {
+        const mapStructElems = (cb: (h: any, i: number) => any) => {
+          const total = dimsTotal(dims);
+          const flat: any[] = new Array(total);
+          for (let i = 0; i < total; i++) {
+            const idxs = lin2multi(i, dims);
+            let cur = view;
+            for (const idx of idxs) cur = cur.idx(idx);
+            flat[i] = cb(mk(cur, path.concat(...idxs), ctx), i);
+          }
+          return reshapeFlatToDims(flat, dims);
+        };
         Object.assign(handle, {
-          get: () => {
-            const total = dimsTotal(dims);
-            const flat: any[] = new Array(total);
-            for (let i = 0; i < total; i++) {
-              const idxs = lin2multi(i, dims);
-              let cur = view;
-              for (const i of idxs) cur = cur.idx(i);
-              flat[i] = mk(cur, path.concat(...idxs), ctx).get();
-            }
-            return reshapeFlatToDims(flat, dims);
-          },
+          get: () => mapStructElems((h) => h.get()),
           set: (nestedVals: any) => {
             const flatObjs = flattenStrictShape<any>(nestedVals, dims);
-            const total = dimsTotal(dims);
-            if (flatObjs.length !== total)
+            if (flatObjs.length !== dimsTotal(dims))
               throw new Error('set: total size mismatch for array-of-structs');
-            const flatRet: any[] = new Array(total);
-            for (let i = 0; i < total; i++) {
-              const idxs = lin2multi(i, dims);
-              // child struct.set returns an object of field store nodes (per our struct.set above)
-              let cur = view;
-              for (const i of idxs) cur = cur.idx(i);
-              flatRet[i] = mk(cur, path.concat(...idxs), ctx).set(flatObjs[i]);
-            }
-            return reshapeFlatToDims(flatRet, dims);
+            return mapStructElems((h, i) => h.set(flatObjs[i]));
           },
         });
       } else if (region.spec.sizes.length > 1) {
@@ -1119,10 +1090,14 @@ export function memOps(
   const posExpr = (pos: FnOp | number): number | PosExpr =>
     pos instanceof FnOp ? PosExpr.term(pos, 1) : pos;
 
+  const getMemState = (segName: string) => (f.getCurFn().node.memOps[segName] ??= { reads: [] });
+  const checkValues = (values: FnOp[], expected: number) => {
+    aarray(values, 'values');
+    if (values.length !== expected)
+      throw new Error(`set/array: wrong length=${values.length}, expected: ${expected}`);
+  };
   function memOpts(name: string, pos: FnOp | number, opts: any = {}) {
-    const fRoot = f.getCurFn().node;
-    if (!fRoot.memOps[name]) fRoot.memOps[name] = { reads: [] };
-    const ms = fRoot.memOps[name];
+    const ms = getMemState(name);
     const _opts = {
       ...opts,
       name,
@@ -1201,8 +1176,10 @@ export function memOps(
     if (isSimd) {
       laneType = lanesOf(type);
     } else if (lanes !== 1) {
+      const vecType = `${type}x${lanes}` as TypeName;
+      if (!SIMDType.has(vecType)) return { offsets, lanes, type: undefined, isSimd: false };
       laneType = type;
-      type = `${type}x${lanes}`;
+      type = vecType;
       isSimd = true;
     }
     // Don't vectorize if already vectorized
@@ -1314,6 +1291,35 @@ export function memOps(
     barrierAllMem(res.idx);
     return res;
   };
+  const buildAtomics = (type: TypeName, width?: 1 | 2 | 4) => {
+    const atomics: Record<string, any> = {
+      store: (value: FnOp) => atomicOp(type, 'store', width, value),
+    };
+    if (width === undefined) {
+      Object.assign(atomics, {
+        notify: (count: FnOp | number = 1) => atomicOp(type, 'notify', undefined, posSym(count)),
+        fence: () => atomicOp(type, 'fence', undefined),
+        wait: (expected: FnOp, timeout: FnOp | number = -1) =>
+          atomicOp(
+            type,
+            'wait',
+            undefined,
+            expected,
+            typeof timeout === 'number' ? i64.const(timeout) : timeout
+          ),
+      });
+    }
+    if (width === undefined || UnsignedType.has(type)) {
+      Object.assign(atomics, {
+        load: () => atomicOp(type, 'load', width),
+        exchange: (v: FnOp) => atomicOp(type, 'xchg', width, v),
+        compareExchange: (expected: FnOp, value: FnOp) =>
+          atomicOp(type, 'cmpxchg', width, expected, value),
+      });
+      for (const op of opsAtomics) atomics[op] = (v: FnOp) => atomicOp(type, op, width, v);
+    }
+    return atomics;
+  };
   function getMut(type: TypeName) {
     const T = (f.types as any)[type];
     const mut: Record<string, any> = {
@@ -1349,30 +1355,21 @@ export function memOps(
   const T = (f.types as any)[type];
 
   // Byte level + as16/as32.
-  // TODO: clenaup!
-  const getByteWidth = (spec: any) =>
-    spec.kind === 'scalar' && spec.size !== undefined ? spec.size : undefined;
-  if (region.spec.kind === 'array' ? getByteWidth(region.spec.type) : getByteWidth(region.spec)) {
-    const byteWidth =
-      region.spec.kind === 'array' ? getByteWidth(region.spec.type) : getByteWidth(region.spec);
-    const width = { 1: 8, 2: 16, 4: 32 }[byteWidth as 1 | 2 | 4];
+  const byteSpec: any = region.spec.kind === 'array' ? region.spec.type : region.spec;
+  const byteWidth: 1 | 2 | 4 | undefined = byteSpec.kind === 'scalar' ? byteSpec.size : undefined;
+  if (byteWidth !== undefined) {
+    const width = (byteWidth * 8) as 8 | 16 | 32;
     if (byteWidth === 1) {
       Object.assign(res, {
         copyFrom({ region: srcRegion, name: srcName }: any, len?: FnOp | number) {
           if (!srcRegion || !srcName) throw new Error('no src region/name');
           const dstName = name;
-          // SRC
           const srcOffsets = getPosLanes(srcRegion);
           const dstOffsets = getPosLanes(region);
           if (srcOffsets.length !== dstOffsets.length && srcOffsets.length !== 1)
             throw new Error('wrong offsets length');
-
-          const fRoot = f.getCurFn().node;
-          if (!fRoot.memOps[srcName]) fRoot.memOps[srcName] = { reads: [] };
-          const msSrc = fRoot.memOps[srcName];
-          // DST
-          if (!fRoot.memOps[dstName]) fRoot.memOps[dstName] = { reads: [] };
-          const msDst = fRoot.memOps[dstName];
+          const msSrc = getMemState(srcName);
+          const msDst = getMemState(dstName);
           if (len === undefined) {
             len =
               typeof region.size === 'number' && typeof srcRegion.size === 'number'
@@ -1410,13 +1407,11 @@ export function memOps(
           return res.length === 1 ? res[0] : res;
         },
         fill(value: FnOp | number, len?: FnOp | number) {
-          const root = f.getCurFn().node;
-          if (!root.memOps[name]) root.memOps[name] = { reads: [] };
+          const ms = getMemState(name);
           const limit = len === undefined ? region.paddedSize : region.size;
           if (len === undefined) len = PosExpr.evalSymSize(f, region.paddedSize);
           const offsets = getPosLanes(region);
           const res = [];
-          const ms = root.memOps[name];
           if (f.opts.checkBounds)
             for (const { pos } of offsets) checkAccess(f, name, region, pos, len, limit);
           for (const { pos } of offsets) {
@@ -1445,6 +1440,7 @@ export function memOps(
     }
     // Should exist on byte level
     if (!IntType.has(type)) throw new Error('wrong type on byteView');
+    const viewOpts = { size: width, align: wasmAlign(byteWidth) };
     if (region.spec.kind === 'array') {
       const count = Math.ceil(region.size / byteWidth);
       if (count * byteWidth > region.paddedSize) {
@@ -1452,59 +1448,22 @@ export function memOps(
           `memOps/byteView: size=${region.size} is not enough for byteWidth=${byteWidth}`
         );
       }
+      const at = (i: number) =>
+        tmp(region, viewOpts, PosExpr.add(posExpr(pos), PosExpr.term(i, byteWidth)));
       Object.assign(res, {
-        get(): FnOp[] {
-          const res = [];
-          const curPos = posExpr(pos);
-          for (let i = 0; i < count; i++) {
-            res.push(
-              tmp(
-                region,
-                { size: width, align: wasmAlign(byteWidth) },
-                PosExpr.add(curPos, PosExpr.term(i, byteWidth))
-              ).load()
-            );
-          }
-          return res;
-        },
+        get: (): FnOp[] => Array.from({ length: count }, (_, i) => at(i).load()),
         set(values: FnOp[]): void {
-          aarray(values, 'values');
-          if (values.length !== count)
-            throw new Error(`set/array: wrong length=${values.length}, expected: ${count}`);
-          const res = [];
-          const curPos = posExpr(pos);
-          for (let i = 0; i < count; i++) {
-            res.push(
-              tmp(
-                region,
-                { size: width, align: wasmAlign(byteWidth) },
-                PosExpr.add(curPos, PosExpr.term(i, byteWidth))
-              ).store(values[i])
-            );
-          }
-          return res as any as void;
+          checkValues(values, count);
+          return values.map((v, i) => at(i).store(v)) as any as void;
         },
       });
     } else {
       Object.assign(res, {
-        get: (): FnOp => tmp(region, { size: width, align: wasmAlign(byteWidth) }).load(),
-        set: (value: FnOp) =>
-          tmp(region, { size: width, align: wasmAlign(byteWidth) }).store(value),
+        get: (): FnOp => tmp(region, viewOpts).load(),
+        set: (value: FnOp) => tmp(region, viewOpts).store(value),
+        atomics: buildAtomics(type, byteWidth),
+        mut: getMut(type),
       });
-      const atomics: Record<string, any> = {
-        store: (value: FnOp) => atomicOp(type, 'store', byteWidth, value),
-      };
-      if (UnsignedType.has(type)) {
-        Object.assign(atomics, {
-          load: () => atomicOp(type, 'load', byteWidth),
-          exchange: (v: FnOp) => atomicOp(type, 'xchg', byteWidth, v),
-          compareExchange: (expected: FnOp, value: FnOp) =>
-            atomicOp(type, 'cmpxchg', byteWidth, expected, value),
-        });
-        for (const op of opsAtomics) atomics[op] = (v: FnOp) => atomicOp(type, op, byteWidth, v);
-      }
-      res.atomics = atomics;
-      res.mut = getMut(type);
     }
     return res;
   }
@@ -1542,9 +1501,7 @@ export function memOps(
           return vecRes;
         },
         set(values: FnOp[]): void {
-          aarray(values, 'values');
-          if (values.length !== region.count!)
-            throw new Error(`set/array: wrong length=${values.length}, expected: ${region.count}`);
+          checkValues(values, region.count!);
           if (region.opts.swapEndianness) values = values.map((i: any) => vT.swapEndianness(i));
           const res = [];
           const vecCount = Math.floor(region.count! / lanes);
@@ -1598,9 +1555,7 @@ export function memOps(
           return res;
         },
         set(values: FnOp[]): void {
-          aarray(values, 'values');
-          if (values.length !== region.count!)
-            throw new Error(`set/array: wrong length=${values.length}, expected: ${region.count}`);
+          checkValues(values, region.count!);
           const res = [];
           const scalarAlign = Math.min(align, wasmAlign(typeSize!));
           const vecAlign = Math.min(align, wasmAlign(vecTypeSize));
@@ -1650,9 +1605,7 @@ export function memOps(
           return res;
         },
         set(values: FnOp[]): void {
-          aarray(values, 'values');
-          if (values.length !== region.count!)
-            throw new Error(`set/array: wrong length=${values.length}, expected: ${region.count}`);
+          checkValues(values, region.count!);
           const res = [];
           let curPos = pos;
           const curAlign = Math.min(align, wasmAlign(typeSize!));
@@ -1681,29 +1634,7 @@ export function memOps(
       },
     });
     // Add atomics
-    if (IntType.has(type) && ScalarType.has(type)) {
-      const atomics: Record<string, any> = {
-        // Loads/stores at this scalar address
-        store: (value: FnOp) => atomicOp(type, 'store', undefined, value),
-        notify: (count: FnOp | number = 1) => atomicOp(type, 'notify', undefined, posSym(count)),
-        // Barriers
-        fence: () => atomicOp(type, 'fence', undefined),
-        wait: (expected: FnOp, timeout: FnOp | number = -1) =>
-          atomicOp(
-            type,
-            'wait',
-            undefined,
-            expected,
-            typeof timeout === 'number' ? i64.const(timeout) : timeout
-          ),
-        load: () => atomicOp(type, 'load', undefined),
-        exchange: (v: FnOp) => atomicOp(type, 'xchg', undefined, v),
-        compareExchange: (expected: FnOp, value: FnOp) =>
-          atomicOp(type, 'cmpxchg', undefined, expected, value),
-      };
-      for (const op of opsAtomics) atomics[op] = (v: FnOp) => atomicOp(type, op, undefined, v);
-      res.atomics = atomics;
-    }
+    if (IntType.has(type) && ScalarType.has(type)) res.atomics = buildAtomics(type);
     res.mut = getMut(type);
   }
   return res;
