@@ -120,6 +120,17 @@ function getTypes(mod: any) {
     return parts;
   };
 
+  const callScalarMod = (fnName: string, toType: TypeName, fromType: TypeName, value: any) => {
+    const fn = mod[fnName];
+    if (!fn) throw new Error(`${fnName}: missing op`);
+    let args = Array.isArray(value) ? value : [value];
+    if (Width64.has(fromType) && IntType.has(fromType)) args = args.flatMap((i) => [i.r0, i.r1]);
+    const res = fn(...args);
+    return (Width64.has(toType) && IntType.has(toType)) || typeof res === 'number'
+      ? [res]
+      : [res.r0, res.r1];
+  };
+
   const convertVal = (toType: TypeName, fromType: TypeName, value: any): any[] => {
     if (toType === fromType) return [Array.isArray(value) ? value.slice() : value];
     const toSimd = types.SIMDType.has(toType);
@@ -136,17 +147,12 @@ function getTypes(mod: any) {
           value.length === 2 &&
           (fromType === 'i32' || fromType === 'u32')
         ) {
-          const r0 = value[0] >>> 0;
-          const r1 = SignedType.has(toType) ? value[1] | 0 : value[1] >>> 0;
-          return [{ r0, r1 }];
+          return [
+            { r0: value[0] >>> 0, r1: SignedType.has(toType) ? value[1] | 0 : value[1] >>> 0 },
+          ];
         }
       }
-      const fn = mod[`${toType}_from_${fromType}`];
-      let args = Array.isArray(value) ? value : [value];
-      if (Width64.has(fromType) && IntType.has(fromType)) args = args.flatMap((i) => [i.r0, i.r1]);
-      const res = fn(...args);
-      if (Width64.has(toType) || typeof res === 'number') return [res];
-      return [res.r0, res.r1];
+      return callScalarMod(`${toType}_from_${fromType}`, toType, fromType, value);
     }
     if (!toSimd && fromSimd) {
       const fromLane = types.ScalarOf(fromType);
@@ -171,15 +177,10 @@ function getTypes(mod: any) {
     const fromLanes = types.lanesOf(fromType);
     if (toLanes === fromLanes) {
       if (value.length === 0) return [];
-      const first = convertVal(toLane, fromLane, value[0]);
-      const count = first.length;
-      if (count === 1) return [value.map((i: any) => convertVal(toLane, fromLane, i)[0])];
-      const parts = Array.from({ length: count }, () => new Array(toLanes));
-      for (let j = 0; j < toLanes; j++) {
-        const res = convertVal(toLane, fromLane, value[j]);
-        for (let i = 0; i < count; i++) parts[i][j] = res[i];
-      }
-      return parts;
+      const convs = value.map((v: any) => convertVal(toLane, fromLane, v));
+      const count = convs[0].length;
+      if (count === 1) return [convs.map((c: any[]) => c[0])];
+      return Array.from({ length: count }, (_, i) => convs.map((c: any[]) => c[i]));
     }
     if (
       fromLanes === toLanes * 2 &&
@@ -188,26 +189,22 @@ function getTypes(mod: any) {
       IntType.has(fromLane) &&
       SignedType.has(toLane) === SignedType.has(fromLane)
     ) {
-      const lo = new Array(toLanes);
-      const hi = new Array(toLanes);
-      for (let i = 0; i < toLanes; i++) {
-        lo[i] = convertVal(toLane, fromLane, value[i])[0];
-        hi[i] = convertVal(toLane, fromLane, value[i + toLanes])[0];
-      }
-      return [lo, hi];
+      return [
+        Array.from({ length: toLanes }, (_, i) => convertVal(toLane, fromLane, value[i])[0]),
+        Array.from(
+          { length: toLanes },
+          (_, i) => convertVal(toLane, fromLane, value[i + toLanes])[0]
+        ),
+      ];
     }
     throw new Error(`convert(${fromType} -> ${toType}): unsupported`);
   };
 
   const castConv = (toType: TypeName, fromType: TypeName, value: any) => {
     if (fromType === toType) return [value];
-    const fn = mod[`${toType}_cast_${fromType}`];
-    if (!fn) throw new Error(`cast(${fromType} -> ${toType}): missing op`);
-    let args = Array.isArray(value) ? value : [value];
-    if (Width64.has(fromType) && IntType.has(fromType)) args = args.flatMap((i) => [i.r0, i.r1]);
-    const res = fn(...args);
-    if ((Width64.has(toType) && IntType.has(toType)) || typeof res === 'number') return [res];
-    return [res.r0, res.r1];
+    if (!mod[`${toType}_cast_${fromType}`])
+      throw new Error(`cast(${fromType} -> ${toType}): missing op`);
+    return callScalarMod(`${toType}_cast_${fromType}`, toType, fromType, value);
   };
 
   const castVec = (fromType: TypeName, toType: TypeName, value: any[]) => {
@@ -282,20 +279,12 @@ function getTypes(mod: any) {
       const checkLane = (lane: number) => types.SIMDUtils.checkLane(lanes, lane);
       for (const op of opsForType(vTypeName)) {
         if (op === 'swapEndianness') {
-          if (types.Width8.has(vTypeName)) {
-            res[op] = (A: number[]) => A.slice();
-            continue;
-          }
-          const mask = types.Width16.has(vTypeName)
-            ? Array.from({ length: 16 }, (_, i) => i ^ 1)
-            : types.SIMDUtils.MASKS[types.Width32.has(vTypeName) ? '32x4' : '64x2'].reverseBytes;
           res[op] = (A: number[]) => {
+            if (laneSize === 1) return A.slice();
             const bytes = encodeVals(A);
             const out = new Uint8Array(bytes.length);
-            for (let i = 0; i < bytes.length; i++) {
-              const src = Math.floor(i / 16) * 16 + mask[i % 16];
-              if (src < bytes.length) out[i] = bytes[src];
-            }
+            for (let i = 0; i < bytes.length; i += laneSize)
+              for (let j = 0; j < laneSize; j++) out[i + j] = bytes[i + laneSize - 1 - j];
             return decodeVals(out);
           };
           continue;
@@ -303,10 +292,9 @@ function getTypes(mod: any) {
         const curOp = T[op];
         const toMaskLane = (x: any) => (x ? MASK_TRUE : MASK_FALSE);
         if (types.opsCompare.has(op)) {
-          if (types.ops2Arg.has(op))
-            res[op] = (A: number[], B: number[]) => A.map((a, j) => toMaskLane(curOp(a, B[j])));
-          else if (types.ops1Arg.has(op))
-            res[op] = (A: number[]) => A.map((a) => toMaskLane(curOp(a)));
+          res[op] = types.ops1Arg.has(op)
+            ? (A: number[]) => A.map((a) => toMaskLane(curOp(a)))
+            : (A: number[], B: number[]) => A.map((a, j) => toMaskLane(curOp(a, B[j])));
         } else if (types.opsVariadic.has(op))
           res[op] = (...args: any) =>
             args.reduceRight((A: number[], B: number[]) => A.map((i, j) => curOp(i, B[j])));
@@ -355,24 +343,16 @@ function getTypes(mod: any) {
         interleave: (vectors: any[]) => {
           const vecCount = vectors.length / lanes;
           const out = [];
-          for (let i = 0; i < vecCount; i++) {
-            for (let r = 0; r < lanes; r++) {
-              const vec = new Array(lanes);
-              for (let c = 0; c < lanes; c++) vec[c] = vectors[c * vecCount + i][r];
-              out.push(vec);
-            }
-          }
+          for (let i = 0; i < vecCount; i++)
+            for (let r = 0; r < lanes; r++)
+              out.push(Array.from({ length: lanes }, (_, c) => vectors[c * vecCount + i][r]));
           return out;
         },
         deinterleave: (vectors: any[]) => {
           const streams = Array.from({ length: lanes }, () => [] as any[]);
-          for (let i = 0; i < vectors.length; i += lanes) {
-            for (let r = 0; r < lanes; r++) {
-              const vec = new Array(lanes);
-              for (let c = 0; c < lanes; c++) vec[c] = vectors[i + c][r];
-              streams[r].push(vec);
-            }
-          }
+          for (let i = 0; i < vectors.length; i += lanes)
+            for (let r = 0; r < lanes; r++)
+              streams[r].push(Array.from({ length: lanes }, (_, c) => vectors[i + c][r]));
           return streams.flat();
         },
         rol,
@@ -490,39 +470,31 @@ function memOps(
       );
   };
 
+  const viewKind = (type: TypeName) =>
+    types.FloatType.has(type) ? 'Float' : SignedType.has(type) ? 'Int' : 'Uint';
+
   function load(type: TypeName, pos: number, opts: any = {}, swapEndianess = false): any {
     if (types.ScalarType.has(type)) {
       const bits = opts.size ?? types.sizeof(type) * 8;
       if (checkBounds) checkBoundsAccess(name, pos, bits / 8, undefined, region.bounds);
       const le = !swapEndianess;
-      if (types.FloatType.has(type))
-        return bits === 32 ? view.getFloat32(pos, le) : view.getFloat64(pos, le);
       const signed = SignedType.has(type);
-      if (bits === 64) {
-        const l = view.getUint32(le ? pos : pos + 4, le);
-        const h = signed
-          ? view.getInt32(le ? pos + 4 : pos, le)
-          : view.getUint32(le ? pos + 4 : pos, le);
-        return { r0: l, r1: h };
+      if (bits === 64 && IntType.has(type)) {
+        return {
+          r0: view.getUint32(le ? pos : pos + 4, le),
+          r1: signed
+            ? view.getInt32(le ? pos + 4 : pos, le)
+            : view.getUint32(le ? pos + 4 : pos, le),
+        };
       }
-      const val =
-        bits === 8
-          ? signed
-            ? view.getInt8(pos)
-            : view.getUint8(pos)
-          : bits === 16
-            ? signed
-              ? view.getInt16(pos, le)
-              : view.getUint16(pos, le)
-            : signed
-              ? view.getInt32(pos, le)
-              : view.getUint32(pos, le);
-      return Width64.has(type) ? { r0: val >>> 0, r1: signed && val < 0 ? -1 : 0 } : val;
+      const val = (view as any)[`get${viewKind(type)}${bits}`](pos, le);
+      return Width64.has(type) && IntType.has(type)
+        ? { r0: val >>> 0, r1: signed && val < 0 ? -1 : 0 }
+        : val;
     }
-    const lanes = types.lanesOf(type);
     const scalarType = types.ScalarOf(type);
     const step = types.sizeof(scalarType);
-    return Array.from({ length: lanes }, (_, i) =>
+    return Array.from({ length: types.lanesOf(type) }, (_, i) =>
       load(scalarType, pos + i * step, opts, swapEndianess)
     );
   }
@@ -532,12 +504,7 @@ function memOps(
       const bits = opts.size ?? types.sizeof(type) * 8;
       if (checkBounds) checkBoundsAccess(name, pos, bits / 8, undefined, region.bounds);
       const le = !swapEndianess;
-      if (types.FloatType.has(type)) {
-        if (bits === 32) view.setFloat32(pos, val, le);
-        else view.setFloat64(pos, val, le);
-        return;
-      }
-      if (Width64.has(type)) {
+      if (Width64.has(type) && IntType.has(type)) {
         if (bits === 64) {
           view.setUint32(pos, le ? val.r0 : val.r1, le);
           view.setUint32(pos + 4, le ? val.r1 : val.r0, le);
@@ -545,17 +512,14 @@ function memOps(
         }
         val = val.r0;
       }
-      const signed = SignedType.has(type);
-      if (bits === 8) signed ? view.setInt8(pos, val) : view.setUint8(pos, val);
-      else if (bits === 16) signed ? view.setInt16(pos, val, le) : view.setUint16(pos, val, le);
-      else signed ? view.setInt32(pos, val, le) : view.setUint32(pos, val, le);
+      (view as any)[`set${viewKind(type)}${bits}`](pos, val, le);
       return;
     }
     const lanes = types.lanesOf(type);
     const scalarType = types.ScalarOf(type);
     const step = types.sizeof(scalarType);
     if (checkBounds) {
-      const width = opts.size ? opts.size / 8 : types.sizeof(scalarType);
+      const width = opts.size ? opts.size / 8 : step;
       for (let i = 0; i < lanes; i++)
         checkBoundsAccess(name, pos + i * step, width, undefined, region.bounds);
     }
@@ -713,12 +677,10 @@ function memOps(
   Object.assign(res, { type });
   if (!type) return res;
 
-  const getByteWidth = (spec: any) =>
-    spec.kind === 'scalar' && spec.size !== undefined ? spec.size : undefined;
-  const byteWidth =
-    region.spec.kind === 'array' ? getByteWidth(region.spec.type) : getByteWidth(region.spec);
+  const byteSpec: any = region.spec.kind === 'array' ? region.spec.type : region.spec;
+  const byteWidth: 1 | 2 | 4 | undefined = byteSpec.kind === 'scalar' ? byteSpec.size : undefined;
   if (byteWidth) {
-    const width = { 1: 8, 2: 16, 4: 32 }[byteWidth as 1 | 2 | 4];
+    const width = (byteWidth * 8) as 8 | 16 | 32;
     if (byteWidth === 1) {
       Object.assign(res, {
         copyFrom({ region: srcRegion, name: srcName }: any, len?: number) {
@@ -891,6 +853,27 @@ function genScope(
       return { action: 'next', state };
     }
   };
+  const runCounted = <State extends StateShape[]>(
+    state: State,
+    n: number,
+    body: (cnt: any, ...s: State) => State,
+    label: string | undefined,
+    atLeastOnce: boolean
+  ): State => {
+    const width = state.length;
+    for (let i = 0; atLeastOnce || i < n;) {
+      const step = runLoopStep<State>(() => body(i, ...state), label, width);
+      state = step.state;
+      if (step.action === 'break') return state;
+      if (step.action === 'redo') {
+        if (step.counter !== undefined) i = step.counter;
+        continue;
+      }
+      i++;
+      if (atLeastOnce && i >= n) return state;
+    }
+    return state;
+  };
   // Runtime scalarizes batchFn kernels with `lanes=1`.
   const getType = (name: TypeName, lanes: number = 1) =>
     typeOps[lanes === 1 || types.SIMDType.has(name) ? name : types.addLanes(name, lanes)];
@@ -914,19 +897,14 @@ function genScope(
           return cb(...state);
         } catch (e) {
           if (!isBr(e)) throw e;
-          if (typeof e.depth === 'string') {
-            if (name !== undefined && e.depth === name) {
-              if (!isLoop) return e.values as State;
-              state = e.values as State;
-              continue;
-            }
-            throw e;
-          }
-          if (e.depth === 0) {
+          const match =
+            typeof e.depth === 'string' ? name !== undefined && e.depth === name : e.depth === 0;
+          if (match) {
             if (!isLoop) return e.values as State;
             state = e.values as State;
             continue;
           }
+          if (typeof e.depth === 'string') throw e;
           throw mkBr(e.depth - 1, e.values);
         }
       }
@@ -996,19 +974,7 @@ function genScope(
       body: (cnt: FnOp, ...s: State) => State,
       label?: string
     ) {
-      const n = N as number;
-      const width = state.length;
-      for (let i = 0; i < n;) {
-        const step = runLoopStep<State>(() => body(i, ...state), label, width);
-        state = step.state;
-        if (step.action === 'break') return state;
-        if (step.action === 'redo') {
-          if (step.counter !== undefined) i = step.counter;
-          continue;
-        }
-        i++;
-      }
-      return state;
+      return runCounted(state, N as number, body, label, false);
     },
     doN1<State extends StateShape[]>(
       state: any,
@@ -1018,17 +984,7 @@ function genScope(
     ) {
       if (opts.checkBounds && N >>> 0 < 1)
         throw new RangeError(`doN1: expected count >= 1, got ${N}`);
-      const width = state.length;
-      for (let cnt = 0; ;) {
-        const step = runLoopStep<State>(() => body(cnt, ...state), label, width);
-        state = step.state;
-        if (step.action === 'break') return state;
-        if (step.action === 'redo') {
-          if (step.counter !== undefined) cnt = step.counter;
-          continue;
-        }
-        if (++cnt >= N) return state;
-      }
+      return runCounted(state, N, body, label, true);
     },
     ifElse<State extends any[] = []>(
       cond: number,
